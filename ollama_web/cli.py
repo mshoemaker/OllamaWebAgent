@@ -15,6 +15,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .agent import OllamaWebAgent, ToolEvent
+from .memory import MemoryStore, SessionStore
 from .search import (
     DEFAULT_ALWAYS_PROMPT_SUBSTRINGS,
     WebToolbox,
@@ -36,6 +37,12 @@ ALLOWLIST_FILE = Path(
     os.environ.get(
         "OLLAMA_WEB_ALLOWLIST_FILE", str(PROJECT_ROOT / "approved_commands.json")
     )
+)
+SESSIONS_DIR = Path(
+    os.environ.get("OLLAMA_WEB_SESSIONS_DIR", str(PROJECT_ROOT / "sessions"))
+)
+MEMORY_FILE = Path(
+    os.environ.get("OLLAMA_WEB_MEMORY_FILE", str(PROJECT_ROOT / "memory.json"))
 )
 
 
@@ -137,7 +144,80 @@ def _format_tool_label(name: str, args: dict[str, Any]) -> str:
         return f"Download: {args.get('url', '')} -> {dest}"
     if name == "run_command":
         return f"Run: {args.get('command', '')}"
+    if name == "save_memory":
+        return f"Remember: {args.get('fact', '')}"
     return f"{name}({args})"
+
+
+def _print_sessions(console: Console, store: SessionStore, active_id: str = "") -> None:
+    sessions = store.list_sessions()
+    if not sessions:
+        console.print("[dim]No saved sessions yet. Conversations auto-save after each turn or via /save <name>.[/dim]")
+        return
+    table = Table(title="Saved Sessions", show_header=True)
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
+    table.add_column("Name", style="bold cyan", no_wrap=True)
+    table.add_column("Model", no_wrap=True)
+    table.add_column("Turns", justify="right", no_wrap=True)
+    table.add_column("Updated", style="dim", no_wrap=True)
+    table.add_column("Preview")
+
+    for idx, s in enumerate(sessions, 1):
+        marker = " *" if active_id and s.session_id == active_id else ""
+        updated_short = s.updated_at.replace("T", " ")[:16]
+        table.add_row(
+            str(idx),
+            f"{s.name}{marker}",
+            s.model,
+            str(s.turns),
+            updated_short,
+            s.preview[:55],
+        )
+    console.print(table)
+    console.print("[dim]Resume any session with /resume <name or #> or `ollama-web -r <name>`[/dim]")
+
+
+def _print_memory(console: Console, memory_store: MemoryStore) -> None:
+    items = memory_store.list_items()
+    if not items:
+        console.print("[dim]Persistent memory is empty. Use /remember <fact> or tell Ollama to remember something.[/dim]")
+        return
+    table = Table(title=f"Persistent Memory ({len(items)})", show_header=True)
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
+    table.add_column("Fact")
+    table.add_column("Saved", style="dim", no_wrap=True)
+    for idx, item in enumerate(items, 1):
+        table.add_row(str(idx), item["fact"], item["saved_at"].replace("T", " ")[:16])
+    console.print(table)
+    console.print(f"[dim]Manage with /remember <fact> or /forget <#> (stored in {memory_store.memory_file})[/dim]")
+
+
+def _print_resume_recap(console: Console, data: dict[str, Any]) -> None:
+    """Show the last 2 user/assistant exchanges so the user sees where they left off."""
+    msgs = data.get("messages") or []
+    exchanges: list[tuple[str, str]] = []
+    for m in msgs:
+        role = m.get("role")
+        content = (m.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            exchanges.append((role, content))
+    tail = exchanges[-4:]
+    if not tail:
+        return
+    lines: list[str] = []
+    for role, content in tail:
+        snippet = content.replace("\n", " ")
+        if len(snippet) > 160:
+            snippet = snippet[:157] + "..."
+        tag = "[bold green]you>[/bold green]" if role == "user" else "[bold cyan]ai>[/bold cyan]"
+        lines.append(f"{tag} {snippet}")
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"Resumed: {data.get('name', data.get('session_id', ''))} ({data.get('turns', 0)} turn(s))",
+            border_style="dim",
+        )
+    )
 
 
 def _print_allowlist(console: Console) -> None:
@@ -434,11 +514,36 @@ def _run_turn(
 def _repl(
     console: Console,
     agent: OllamaWebAgent,
+    session_store: SessionStore,
+    memory_store: MemoryStore,
     show_thinking: bool = False,
     auto_yes: bool = False,
+    resume_selector: str | None = None,
+    explicit_model: bool = False,
 ) -> int:
     ok_ollama, _ = agent.check_ollama()
     ok_sx, _ = agent.toolbox.check_searxng()
+
+    current_session_id: str | None = None
+    current_session_name: str = ""
+    resumed_data: dict[str, Any] | None = None
+
+    if resume_selector is not None:
+        loaded = session_store.load(resume_selector)
+        if loaded:
+            resumed_data = loaded
+            current_session_id = str(loaded.get("session_id") or "")
+            current_session_name = str(loaded.get("name") or current_session_id)
+            if not explicit_model and loaded.get("model"):
+                agent.model = str(loaded["model"])
+            agent.load_session_messages(
+                loaded.get("messages") or [],
+                loaded.get("last_sources") or [],
+            )
+        else:
+            console.print(
+                f"[yellow]No saved session matched '{resume_selector}'. Starting a fresh session.[/yellow]"
+            )
 
     backend_badge = (
         "[green]SearXNG (local)[/green]"
@@ -452,16 +557,22 @@ def _repl(
         if agent.allow_actions
         else "[yellow]read-only[/yellow]"
     )
+    mem_count = len(memory_store.list_items())
+    session_count = len(session_store.list_sessions())
 
     console.print(
         Panel.fit(
             f"[bold cyan]Ollama Web Research Agent[/bold cyan]\n"
             f"Model: [bold]{agent.model}[/bold] | Search: {backend_badge} | "
             f"Think: [bold]{'on' if agent.think else 'off'}[/bold] | Actions: {actions_badge}\n"
-            f"[dim]Type your question, or /help for commands (/model, /models, /allow, /actions, /think, /exit)[/dim]",
+            f"Memory: [bold]{mem_count}[/bold] fact(s) | Saved sessions: [bold]{session_count}[/bold]\n"
+            f"[dim]Type your question, or /help for commands (/save, /sessions, /resume, /remember, /models, /exit)[/dim]",
             border_style="cyan",
         )
     )
+
+    if resumed_data:
+        _print_resume_recap(console, resumed_data)
 
     if not ok_ollama:
         console.print("[red]Warning:[/red] Ollama does not appear to be running at " + agent.ollama_url)
@@ -482,11 +593,23 @@ def _repl(
             arg = parts[1].strip() if len(parts) > 1 else ""
 
             if cmd in ("/exit", "/quit", "/q"):
+                if current_session_id:
+                    console.print(
+                        f"[dim]Session saved as '{current_session_name or current_session_id}'. "
+                        f"Resume anytime with: ollama-web -r {current_session_id}[/dim]"
+                    )
                 console.print("[dim]Bye![/dim]")
                 return 0
             if cmd == "/help":
                 console.print(
                     "[bold]Commands:[/bold]\n"
+                    "  /save [name]             Save/rename this conversation so you can resume it later\n"
+                    "  /sessions                List saved conversations\n"
+                    "  /resume [name or #]      Resume latest or chosen saved conversation\n"
+                    "  /delete <name or #>      Delete a saved conversation\n"
+                    "  /remember <fact>         Save a persistent fact across all future sessions\n"
+                    "  /memory                  View persistent cross-session memory\n"
+                    "  /forget <# or keyword>   Remove a persistent memory item (--all to clear)\n"
                     "  /model <name>            Switch Ollama model\n"
                     "  /models                  List installed models, capabilities & notes\n"
                     "  /note <model> <comment>  Set/update the 'Best Used For' note for a model\n"
@@ -497,9 +620,97 @@ def _repl(
                     "  /fetch <url>             Fetch & preview cleaned text from a URL\n"
                     "  /sources                 Show sources from the last answer\n"
                     "  /status                  Check Ollama & SearXNG health\n"
-                    "  /clear                   Clear conversation history\n"
+                    "  /clear                   Start a fresh new conversation\n"
                     "  /exit                    Quit"
                 )
+                continue
+            if cmd == "/save":
+                if len(agent.messages) <= 1:
+                    console.print("[yellow]Nothing to save yet — ask a question first.[/yellow]")
+                    continue
+                if arg:
+                    current_session_id, path = session_store.rename_or_save_as(
+                        old_session_id=current_session_id,
+                        new_name=arg,
+                        messages=agent.messages,
+                        model=agent.model,
+                        think=agent.think,
+                        sources=agent.last_sources,
+                    )
+                    current_session_name = arg
+                else:
+                    if not current_session_id:
+                        first_user = next(
+                            (m.get("content", "") for m in agent.messages if m.get("role") == "user"),
+                            "",
+                        )
+                        current_session_id = session_store.make_new_id(first_user)
+                        current_session_name = current_session_id
+                    path = session_store.save(
+                        session_id=current_session_id,
+                        messages=agent.messages,
+                        model=agent.model,
+                        think=agent.think,
+                        name=current_session_name,
+                        sources=agent.last_sources,
+                    )
+                console.print(
+                    f"[green]Saved session:[/green] [bold]{current_session_name}[/bold] "
+                    f"[dim](resume with: ollama-web -r {current_session_id})[/dim]"
+                )
+                continue
+            if cmd == "/sessions":
+                _print_sessions(console, session_store, active_id=current_session_id or "")
+                continue
+            if cmd == "/resume":
+                loaded = session_store.load(arg or "latest")
+                if not loaded:
+                    console.print(
+                        f"[yellow]No saved session found matching '{arg or 'latest'}'.[/yellow]"
+                    )
+                    continue
+                current_session_id = str(loaded.get("session_id") or "")
+                current_session_name = str(loaded.get("name") or current_session_id)
+                if loaded.get("model"):
+                    agent.model = str(loaded["model"])
+                agent.load_session_messages(
+                    loaded.get("messages") or [],
+                    loaded.get("last_sources") or [],
+                )
+                _print_resume_recap(console, loaded)
+                continue
+            if cmd == "/delete":
+                if not arg:
+                    console.print("Usage: /delete <session name or #>")
+                    continue
+                removed = session_store.delete(arg)
+                if not removed:
+                    console.print(f"[yellow]No saved session matched '{arg}'.[/yellow]")
+                else:
+                    if current_session_id == removed.session_id:
+                        current_session_id = None
+                        current_session_name = ""
+                    console.print(f"[dim]Deleted session: {removed.name}[/dim]")
+                continue
+            if cmd == "/remember":
+                if not arg:
+                    console.print("Usage: /remember <fact to remember across sessions>")
+                    continue
+                ok, msg = memory_store.add(arg)
+                if ok:
+                    console.print(f"[green]Remembered:[/green] {msg}")
+                else:
+                    console.print(f"[yellow]{msg}[/yellow]")
+                continue
+            if cmd == "/memory":
+                _print_memory(console, memory_store)
+                continue
+            if cmd == "/forget":
+                if not arg:
+                    console.print("Usage: /forget <# or keyword>  (or /forget --all)")
+                    continue
+                ok, msg = memory_store.remove(arg)
+                console.print(f"[dim]{msg}[/dim]" if ok else f"[yellow]{msg}[/yellow]")
                 continue
             if cmd == "/actions":
                 agent.allow_actions = not agent.allow_actions
@@ -544,7 +755,9 @@ def _repl(
                 continue
             if cmd == "/clear":
                 agent.reset()
-                console.print("[dim]Conversation cleared.[/dim]")
+                current_session_id = None
+                current_session_name = ""
+                console.print("[dim]Started a fresh conversation (previous saved sessions are untouched).[/dim]")
                 continue
             if cmd == "/status":
                 _print_status(console, agent)
@@ -600,7 +813,19 @@ def _repl(
             console.print(f"[yellow]Unknown command: {cmd}. Type /help for options.[/yellow]")
             continue
 
-        _run_turn(console, agent, prompt, show_thinking=show_thinking, auto_yes=auto_yes)
+        rc = _run_turn(console, agent, prompt, show_thinking=show_thinking, auto_yes=auto_yes)
+        if rc == 0:
+            if not current_session_id:
+                current_session_id = session_store.make_new_id(prompt)
+                current_session_name = current_session_id
+            session_store.save(
+                session_id=current_session_id,
+                messages=agent.messages,
+                model=agent.model,
+                think=agent.think,
+                name=current_session_name,
+                sources=agent.last_sources,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -615,8 +840,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "-m", "--model",
-        default=DEFAULT_MODEL,
+        default=None,
         help=f"Ollama model name (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "-r", "--resume",
+        nargs="?",
+        const="latest",
+        default=None,
+        help="Resume the latest saved conversation, or pass a session name/number.",
+    )
+    parser.add_argument(
+        "--sessions",
+        action="store_true",
+        help="List all saved conversation sessions and exit.",
     )
     parser.add_argument(
         "--think",
@@ -685,18 +922,29 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     console = Console()
 
+    session_store = SessionStore(SESSIONS_DIR)
+    memory_store = MemoryStore(MEMORY_FILE)
+
+    if args.sessions:
+        _print_sessions(console, session_store)
+        return 0
+
+    explicit_model = args.model is not None
+    selected_model = args.model or DEFAULT_MODEL
+
     toolbox = WebToolbox(
         searxng_url=args.searxng_url,
         allow_ddg_fallback=not args.strict_searxng,
     )
     agent = OllamaWebAgent(
-        model=args.model,
+        model=selected_model,
         ollama_url=args.ollama_url,
         toolbox=toolbox,
         num_ctx=args.ctx,
         think=args.think or args.show_thinking,
         max_steps=args.max_steps,
         allow_actions=not args.read_only,
+        memory_store=memory_store,
     )
 
     if args.status:
@@ -704,8 +952,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.prompt:
+        if args.resume is not None:
+            loaded = session_store.load(args.resume)
+            if loaded:
+                if not explicit_model and loaded.get("model"):
+                    agent.model = str(loaded["model"])
+                agent.load_session_messages(
+                    loaded.get("messages") or [],
+                    loaded.get("last_sources") or [],
+                )
         question = " ".join(args.prompt).strip()
-        return _run_turn(
+        rc = _run_turn(
             console,
             agent,
             question,
@@ -714,8 +971,30 @@ def main(argv: list[str] | None = None) -> int:
             show_thinking=args.show_thinking,
             auto_yes=args.yes,
         )
+        if rc == 0 and args.resume is not None:
+            loaded = session_store.load(args.resume)
+            sid = str((loaded or {}).get("session_id") or args.resume)
+            sname = str((loaded or {}).get("name") or sid)
+            session_store.save(
+                session_id=sid,
+                messages=agent.messages,
+                model=agent.model,
+                think=agent.think,
+                name=sname,
+                sources=agent.last_sources,
+            )
+        return rc
 
-    return _repl(console, agent, show_thinking=args.show_thinking, auto_yes=args.yes)
+    return _repl(
+        console,
+        agent,
+        session_store=session_store,
+        memory_store=memory_store,
+        show_thinking=args.show_thinking,
+        auto_yes=args.yes,
+        resume_selector=args.resume,
+        explicit_model=explicit_model,
+    )
 
 
 if __name__ == "__main__":

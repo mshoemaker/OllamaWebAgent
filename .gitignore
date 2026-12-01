@@ -9,3 +9,5 @@ searxng/settings.yml
 searxng/uwsgi.ini
 searxng/limiter.toml
 downloads/
+sessions/
+memory.json

@@ -23,6 +23,11 @@ ollama-web --think "Summarize today's top AI news"
 ollama-web --plain "Latest Remotion v4 release notes"
 ollama-web --json "Current USD to EUR exchange rate"
 
+# Resume your most recent conversation (or a named one)
+ollama-web -r
+ollama-web -r my-topic
+ollama-web --sessions
+
 # Check Ollama, SearXNG, and tool-capable models
 ollama-web --status
 ```
@@ -30,6 +35,13 @@ ollama-web --status
 ## Interactive Commands
 
 Inside `ollama-web`:
+- `/save [name]` — save or rename the current conversation so you can resume it later
+- `/sessions` — list all saved conversations (`sessions/` auto-saves after every turn)
+- `/resume [name or #]` — resume the latest or a specific saved conversation
+- `/delete <name or #>` — delete a saved conversation
+- `/remember <fact>` — save a persistent fact across all future conversations (`memory.json`)
+- `/memory` — list all saved persistent memory facts
+- `/forget <# or keyword>` — remove a memory item (`--all` to clear)
 - `/model <name>` — switch models on the fly (e.g., `/model gemma4:12b`)
 - `/models` — list installed Ollama models, tool support, and "Best Used For" notes
 - `/note <model> <comment>` — set or update a model's note (saved in `model_notes.json`)

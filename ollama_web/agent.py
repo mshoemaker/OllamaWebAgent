@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 import httpx
 
+from .memory import MemoryStore
 from .search import WebToolbox
 
 READ_ONLY_TOOLS: list[dict[str, Any]] = [
@@ -98,6 +99,27 @@ READ_ONLY_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory",
+            "description": (
+                "Save a concise, durable fact or preference to the user's persistent cross-session "
+                "memory so it is remembered in future conversations. ONLY call this when the user "
+                "explicitly asks you to remember something or push a note/fact to memory."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fact": {
+                        "type": "string",
+                        "description": "Concise fact, preference, or project note to remember.",
+                    },
+                },
+                "required": ["fact"],
+            },
+        },
+    },
 ]
 
 ACTION_TOOLS: list[dict[str, Any]] = [
@@ -164,7 +186,7 @@ ACTION_TOOLS: list[dict[str, Any]] = [
 APPROVAL_REQUIRED_TOOLS = {"download_file", "run_command"}
 
 
-def build_system_prompt(allow_actions: bool = True) -> str:
+def build_system_prompt(allow_actions: bool = True, memory_block: str = "") -> str:
     now = datetime.now().astimezone()
     date_str = now.strftime("%A, %B %d, %Y %I:%M %p %Z")
     action_rules = ""
@@ -179,7 +201,8 @@ def build_system_prompt(allow_actions: bool = True) -> str:
         )
     return (
         f"You are a sharp, accurate local AI research assistant with live internet access on Windows.\n"
-        f"Current local date & time: {date_str}.\n\n"
+        f"Current local date & time: {date_str}.\n"
+        f"{memory_block}\n"
         "Research rules:\n"
         "1. Always call `web_search` or `news_search` FIRST for any factual, time-sensitive, "
         "technical, pricing, software version, news, or verifiable question. Never guess or "
@@ -229,6 +252,7 @@ class OllamaWebAgent:
         max_steps: int = 8,
         temperature: float = 0.3,
         allow_actions: bool = True,
+        memory_store: MemoryStore | None = None,
     ) -> None:
         self.model = model
         self.ollama_url = ollama_url.rstrip("/")
@@ -238,16 +262,31 @@ class OllamaWebAgent:
         self.max_steps = max_steps
         self.temperature = temperature
         self.allow_actions = allow_actions
+        self.memory_store = memory_store
         self.messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(self.allow_actions)}
+            {"role": "system", "content": self._system_prompt()}
         ]
         self.last_sources: list[dict[str, str]] = []
 
+    def _system_prompt(self) -> str:
+        mem_block = self.memory_store.format_for_prompt() if self.memory_store else ""
+        return build_system_prompt(self.allow_actions, memory_block=mem_block)
+
     def reset(self) -> None:
-        self.messages = [
-            {"role": "system", "content": build_system_prompt(self.allow_actions)}
-        ]
+        self.messages = [{"role": "system", "content": self._system_prompt()}]
         self.last_sources = []
+
+    def load_session_messages(
+        self,
+        saved_messages: list[dict[str, Any]],
+        sources: list[dict[str, str]] | None = None,
+    ) -> None:
+        """Restore a previously saved conversation into this agent."""
+        self.messages = [{"role": "system", "content": self._system_prompt()}]
+        for msg in saved_messages:
+            if msg.get("role") != "system":
+                self.messages.append(dict(msg))
+        self.last_sources = list(sources or [])
 
     def check_ollama(self) -> tuple[bool, str]:
         try:
@@ -478,6 +517,15 @@ class OllamaWebAgent:
             chars = len(res.get("content", ""))
             return res, f"read {chars:,} chars"
 
+        if name == "save_memory":
+            fact = str(args.get("fact", "")).strip()
+            if not self.memory_store:
+                return {"error": "Persistent memory store is not configured."}, "memory unavailable"
+            ok, msg = self.memory_store.add(fact)
+            if ok:
+                return {"status": "saved", "fact": msg}, f"saved to memory"
+            return {"status": "skipped", "message": msg}, msg
+
         return {"error": f"Unknown tool: {name}"}, f"unknown tool {name}"
 
     def ask(
@@ -490,11 +538,8 @@ class OllamaWebAgent:
     ) -> TurnResult:
         """Run one full multi-step research turn and return the final answer."""
         t0 = time.perf_counter()
-        # Keep system date and action rules fresh
-        self.messages[0] = {
-            "role": "system",
-            "content": build_system_prompt(self.allow_actions),
-        }
+        # Keep system date, action rules, and persistent memory fresh
+        self.messages[0] = {"role": "system", "content": self._system_prompt()}
         self.messages.append({"role": "user", "content": prompt})
 
         seen_calls: set[str] = set()
