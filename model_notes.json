@@ -1,0 +1,9 @@
+{
+  "qwen3.5:2b": "Ultra-fast on GPU; quick lookups & simple searches",
+  "qwen3.5:4b": "Default — fast on 6 GB GPU; best all-around web research & tool use",
+  "qwen2.5-coder:7b": "Fits on 6 GB GPU; fast coding, scripting & debugging",
+  "gemma4:12b": "Stronger writing, brainstorming & nuance (partial CPU offload)",
+  "qwen3.8:27b": "Deep reasoning & hard research questions (CPU/RAM offload, slower)",
+  "gemma4:26b": "High-quality writing & broad analysis (CPU/RAM offload, slower)",
+  "qwen3-coder:30b": "Heavyweight coding & complex refactors (CPU/RAM offload, slower)"
+}

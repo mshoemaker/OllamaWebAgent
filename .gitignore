@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.uv-cache/
+searxng/settings.yml
+searxng/uwsgi.ini
+searxng/limiter.toml
+downloads/

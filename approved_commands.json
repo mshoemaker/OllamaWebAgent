@@ -1,0 +1,35 @@
+{
+  "allow_prefixes": [
+    "dir",
+    "ls",
+    "Get-ChildItem",
+    "Get-Date",
+    "Get-Location",
+    "pwd",
+    "whoami",
+    "hostname",
+    "git status",
+    "git log",
+    "git diff",
+    "git branch",
+    "ollama list",
+    "ollama ps",
+    "ollama --version",
+    "python --version",
+    "node --version",
+    "docker ps",
+    "nvidia-smi"
+  ],
+  "always_prompt_substrings": [
+    "|",
+    ";",
+    "&&",
+    "||",
+    ">",
+    "<",
+    "$(",
+    "`",
+    "\n",
+    "\r"
+  ]
+}
