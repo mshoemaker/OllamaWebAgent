@@ -195,15 +195,40 @@ def _format_diff_text(diff_str: str) -> Text:
     return text
 
 
+def _fmt_tok(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
 def _format_ctx_badge(used: int, limit: int) -> str:
     pct = min(999, int(round(100 * used / max(1, limit))))
-    used_k = f"{used / 1000:.1f}k" if used >= 1000 else str(used)
-    lim_k = f"{limit / 1000:.1f}k" if limit >= 1000 else str(limit)
+    used_k = _fmt_tok(used)
+    lim_k = _fmt_tok(limit)
     if pct >= 85:
         return f"[bold red]Ctx: {used_k}/{lim_k} ({pct}% — run /compact)[/bold red]"
     if pct >= 70:
         return f"[yellow]Ctx: {used_k}/{lim_k} ({pct}%)[/yellow]"
     return f"Ctx: {used_k}/{lim_k} ({pct}%)"
+
+
+def _print_stats(console: Console, agent: OllamaWebAgent) -> None:
+    st = agent.get_token_stats()
+    used = agent.estimated_ctx_tokens()
+    table = Table(title="Session Token Usage", show_header=True)
+    table.add_column("Metric", style="cyan", no_wrap=True)
+    table.add_column("Value")
+    table.add_row("Model", f"{agent.model} ({'CPU-only' if agent.cpu_only else 'GPU'})")
+    table.add_row("Turns", str(st["turns"]))
+    table.add_row("Input Tokens", f"{st['in_tokens']:,} ({_fmt_tok(st['in_tokens'])})")
+    table.add_row("Output Tokens", f"{st['out_tokens']:,} ({_fmt_tok(st['out_tokens'])})")
+    table.add_row("Total Tokens", f"{st['total_tokens']:,} ({_fmt_tok(st['total_tokens'])})")
+    table.add_row("Avg Speed", f"{st['avg_tokens_per_sec']:.1f} tok/s")
+    table.add_row("Context Window", _format_ctx_badge(used, agent.num_ctx))
+    table.add_row("Estimated Cost", "[green]$0.00 (100% local)[/green]")
+    console.print(table)
 
 
 def _print_sessions(console: Console, store: SessionStore, active_id: str = "") -> None:
@@ -689,6 +714,10 @@ def _run_turn(
                         "elapsed_s": res.elapsed_s,
                         "prompt_tokens": res.prompt_tokens,
                         "eval_tokens": res.eval_tokens,
+                        "total_in_tokens": res.total_in_tokens,
+                        "total_out_tokens": res.total_out_tokens,
+                        "tokens_per_sec": res.tokens_per_sec,
+                        "session_tokens": agent.get_token_stats(),
                         "answer": res.answer,
                         "sources": res.sources,
                         "tool_calls": [
@@ -809,9 +838,12 @@ def _run_turn(
         console.print(Markdown(res.answer or "_(empty response)_"))
 
     ctx_badge = _format_ctx_badge(agent.estimated_ctx_tokens(), agent.num_ctx)
+    tps_part = f" @ {res.tokens_per_sec:.1f} tok/s" if res.tokens_per_sec > 0 else ""
+    tok_turn = f"{_fmt_tok(res.total_in_tokens)} in / {_fmt_tok(res.total_out_tokens)} out{tps_part}"
+    tok_sess = f"{_fmt_tok(agent.session_in_tokens)} in / {_fmt_tok(agent.session_out_tokens)} out"
     console.print(
         f"\n[dim]Model: {res.model} | Steps: {len(res.tool_events)} | "
-        f"Sources: {len(res.sources)} | {ctx_badge} | Time: {res.elapsed_s}s[/dim]\n"
+        f"Tokens: {tok_turn} | Session: {tok_sess} | {ctx_badge} | Time: {res.elapsed_s}s[/dim]\n"
     )
     return 0
 
@@ -845,6 +877,7 @@ def _repl(
             agent.load_session_messages(
                 loaded.get("messages") or [],
                 loaded.get("last_sources") or [],
+                loaded.get("token_stats") or {},
             )
         else:
             console.print(
@@ -959,6 +992,7 @@ def _repl(
                     "  /fetch <url>             Fetch & preview cleaned text from a URL or online PDF\n"
                     "  /download <url> [dest]   Directly download a file to disk\n"
                     "  /sources                 Show sources from the last answer\n"
+                    "  /stats                   Show detailed session token usage & tok/s (alias: /tokens)\n"
                     "  /status                  Check Ollama, SearXNG & workspace health\n"
                     "  /clear                   Start a fresh new conversation\n"
                     "  /exit                    Quit"
@@ -1055,6 +1089,7 @@ def _repl(
                         model=agent.model,
                         think=agent.think,
                         sources=agent.last_sources,
+                        token_stats=agent.get_token_stats(),
                     )
                     current_session_name = arg
                 else:
@@ -1072,6 +1107,7 @@ def _repl(
                         think=agent.think,
                         name=current_session_name,
                         sources=agent.last_sources,
+                        token_stats=agent.get_token_stats(),
                     )
                 console.print(
                     f"[green]Saved session:[/green] [bold]{current_session_name}[/bold] "
@@ -1201,6 +1237,9 @@ def _repl(
             elif cmd == "/jobs":
                 _print_jobs(console)
                 continue
+            elif cmd in ("/stats", "/tokens"):
+                _print_stats(console, agent)
+                continue
             elif cmd == "/status":
                 _print_status(console, agent)
                 continue
@@ -1288,6 +1327,7 @@ def _repl(
                         think=agent.think,
                         name=current_session_name,
                         sources=agent.last_sources,
+                        token_stats=agent.get_token_stats(),
                     )
                 continue
             elif cmd in ("/agy", "/antigravity"):
@@ -1327,6 +1367,7 @@ def _repl(
                         think=agent.think,
                         name=current_session_name,
                         sources=agent.last_sources,
+                        token_stats=agent.get_token_stats(),
                     )
                 continue
             elif cmd == "/download":

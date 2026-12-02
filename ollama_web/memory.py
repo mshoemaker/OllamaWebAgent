@@ -100,6 +100,7 @@ class SessionStore:
         name: str = "",
         sources: list[dict[str, str]] | None = None,
         created_at: str = "",
+        token_stats: dict[str, Any] | None = None,
     ) -> Path:
         compact = _compact_messages_for_storage(messages)
         user_msgs = [m.get("content", "") for m in compact if m.get("role") == "user" and m.get("content")]
@@ -126,6 +127,7 @@ class SessionStore:
             "turns": len(user_msgs),
             "preview": preview,
             "last_sources": sources or [],
+            "token_stats": token_stats or {},
             "messages": compact,
         }
         path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -139,6 +141,7 @@ class SessionStore:
         model: str,
         think: bool = False,
         sources: list[dict[str, str]] | None = None,
+        token_stats: dict[str, Any] | None = None,
     ) -> tuple[str, Path]:
         new_id = _slugify(new_name, max_len=64)
         created_at = ""
@@ -162,6 +165,7 @@ class SessionStore:
             name=new_name.strip() or new_id,
             sources=sources,
             created_at=created_at,
+            token_stats=token_stats,
         )
         return new_id, path
 

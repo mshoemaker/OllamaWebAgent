@@ -487,6 +487,9 @@ class TurnResult:
     model: str = ""
     prompt_tokens: int = 0
     eval_tokens: int = 0
+    total_in_tokens: int = 0
+    total_out_tokens: int = 0
+    tokens_per_sec: float = 0.0
 
 
 class OllamaWebAgent:
@@ -526,6 +529,10 @@ class OllamaWebAgent:
         self.last_sources: list[dict[str, str]] = []
         self.last_prompt_tokens: int = 0
         self.last_eval_tokens: int = 0
+        self.session_in_tokens: int = 0
+        self.session_out_tokens: int = 0
+        self.session_eval_seconds: float = 0.0
+        self.session_turns: int = 0
 
     def refresh_project_context(self) -> list[Path]:
         files, block = load_project_context(self.cwd)
@@ -567,11 +574,16 @@ class OllamaWebAgent:
         self.last_sources = []
         self.last_prompt_tokens = 0
         self.last_eval_tokens = 0
+        self.session_in_tokens = 0
+        self.session_out_tokens = 0
+        self.session_eval_seconds = 0.0
+        self.session_turns = 0
 
     def load_session_messages(
         self,
         saved_messages: list[dict[str, Any]],
         sources: list[dict[str, str]] | None = None,
+        token_stats: dict[str, Any] | None = None,
     ) -> None:
         """Restore a previously saved conversation into this agent."""
         self.messages = [{"role": "system", "content": self._system_prompt()}]
@@ -581,6 +593,26 @@ class OllamaWebAgent:
         self.last_sources = list(sources or [])
         self.last_prompt_tokens = 0
         self.last_eval_tokens = 0
+        stats = token_stats or {}
+        self.session_in_tokens = int(stats.get("in_tokens") or 0)
+        self.session_out_tokens = int(stats.get("out_tokens") or 0)
+        self.session_eval_seconds = float(stats.get("eval_seconds") or 0.0)
+        self.session_turns = int(stats.get("turns") or 0)
+
+    def get_token_stats(self) -> dict[str, Any]:
+        avg_tps = (
+            round(self.session_out_tokens / self.session_eval_seconds, 1)
+            if self.session_eval_seconds > 0
+            else 0.0
+        )
+        return {
+            "in_tokens": self.session_in_tokens,
+            "out_tokens": self.session_out_tokens,
+            "total_tokens": self.session_in_tokens + self.session_out_tokens,
+            "eval_seconds": round(self.session_eval_seconds, 2),
+            "avg_tokens_per_sec": avg_tps,
+            "turns": self.session_turns,
+        }
 
     def check_ollama(self) -> tuple[bool, str]:
         try:
@@ -685,7 +717,7 @@ class OllamaWebAgent:
         on_token: Callable[[str], None] | None = None,
         think_override: bool | None = None,
         keep_alive: int | str | None = None,
-    ) -> tuple[dict[str, Any], int, int]:
+    ) -> tuple[dict[str, Any], int, int, float]:
         options: dict[str, Any] = {
             "num_ctx": self.num_ctx,
             "temperature": self.temperature,
@@ -714,6 +746,7 @@ class OllamaWebAgent:
         tool_calls: list[dict[str, Any]] = []
         prompt_tokens = 0
         eval_tokens = 0
+        eval_seconds = 0.0
 
         with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
             with client.stream(
@@ -740,6 +773,8 @@ class OllamaWebAgent:
                     if chunk.get("done"):
                         prompt_tokens = int(chunk.get("prompt_eval_count") or 0)
                         eval_tokens = int(chunk.get("eval_count") or 0)
+                        eval_ns = int(chunk.get("eval_duration") or 0)
+                        eval_seconds = eval_ns / 1e9 if eval_ns > 0 else 0.0
 
         result: dict[str, Any] = {
             "role": "assistant",
@@ -749,7 +784,7 @@ class OllamaWebAgent:
             result["thinking"] = "".join(thinking_parts)
         if tool_calls:
             result["tool_calls"] = tool_calls
-        return result, prompt_tokens, eval_tokens
+        return result, prompt_tokens, eval_tokens, eval_seconds
 
     def compact_history(self) -> tuple[bool, str, int, int]:
         """Summarize conversation history to free up context window. Returns (ok, summary, before_msgs, after_msgs)."""
@@ -767,11 +802,14 @@ class OllamaWebAgent:
             "Keep it under 350 words using crisp bullet points."
         )
         req_messages = list(self.messages) + [{"role": "user", "content": compact_prompt}]
-        msg, p_tok, e_tok = self._call_ollama(
+        msg, p_tok, e_tok, e_sec = self._call_ollama(
             messages_override=req_messages,
             include_tools=False,
             think_override=False,
         )
+        self.session_in_tokens += p_tok
+        self.session_out_tokens += e_tok
+        self.session_eval_seconds += e_sec
         summary = (msg.get("content") or "").strip()
         if not summary:
             return False, "Model returned an empty summary.", before_count, before_count
@@ -1035,6 +1073,9 @@ class OllamaWebAgent:
         final_answer = ""
         last_p_tok = 0
         last_e_tok = 0
+        turn_in_tok = 0
+        turn_out_tok = 0
+        turn_eval_sec = 0.0
         keep_gpu_free_after_turn = False
 
         for step in range(1, self.max_steps + 2):
@@ -1042,17 +1083,21 @@ class OllamaWebAgent:
             if on_thinking_start:
                 on_thinking_start(step)
 
-            msg, p_tok, e_tok = self._call_ollama(
+            msg, p_tok, e_tok, e_sec = self._call_ollama(
                 include_tools=allow_tools,
                 on_token=on_token,
                 keep_alive=0 if keep_gpu_free_after_turn else None,
             )
             if p_tok:
                 last_p_tok = p_tok
+                turn_in_tok += p_tok
                 self.last_prompt_tokens = p_tok
             if e_tok:
                 last_e_tok = e_tok
+                turn_out_tok += e_tok
                 self.last_eval_tokens = e_tok
+            if e_sec > 0:
+                turn_eval_sec += e_sec
 
             if msg.get("thinking"):
                 all_thinking.append(msg["thinking"])
@@ -1140,6 +1185,12 @@ class OllamaWebAgent:
         if keep_gpu_free_after_turn:
             self.unload_vram()
 
+        self.session_in_tokens += turn_in_tok
+        self.session_out_tokens += turn_out_tok
+        self.session_eval_seconds += turn_eval_sec
+        self.session_turns += 1
+        tps = round(turn_out_tok / turn_eval_sec, 1) if turn_eval_sec > 0 else 0.0
+
         return TurnResult(
             answer=final_answer,
             thinking="\n\n".join(all_thinking).strip(),
@@ -1149,4 +1200,7 @@ class OllamaWebAgent:
             model=self.model,
             prompt_tokens=last_p_tok,
             eval_tokens=last_e_tok,
+            total_in_tokens=turn_in_tok,
+            total_out_tokens=turn_out_tok,
+            tokens_per_sec=tps,
         )
