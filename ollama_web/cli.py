@@ -18,6 +18,7 @@ from rich.table import Table
 from rich.text import Text
 
 from .agent import OllamaWebAgent, ToolEvent
+from .consultants import consult_antigravity, consult_claude, find_antigravity, find_claude
 from .memory import MemoryStore, SessionStore
 from .search import (
     DEFAULT_ALWAYS_PROMPT_SUBSTRINGS,
@@ -161,6 +162,12 @@ def _format_tool_label(name: str, args: dict[str, Any]) -> str:
         return f"Download: {args.get('url', '')} -> {dest}"
     if name == "run_command":
         return f"Run: {args.get('command', '')}"
+    if name == "ask_claude":
+        mode = args.get("mode", "advisory")
+        return f"Consult Claude Code ({mode})"
+    if name == "ask_antigravity":
+        mode = args.get("mode", "plan")
+        return f"Consult Antigravity ({mode})"
     if name == "save_memory":
         return f"Remember: {args.get('fact', '')}"
     return f"{name}({args})"
@@ -335,6 +342,16 @@ def _print_status(console: Console, agent: OllamaWebAgent) -> None:
     )
     proj_names = ", ".join(p.name for p in agent.project_context_files) or "none"
     table.add_row("Workspace", "[cyan]CWD[/cyan]", f"{agent.cwd} (context: {proj_names})")
+    avail_consultants = []
+    if find_claude():
+        avail_consultants.append("Claude Code (/claude)")
+    if find_antigravity():
+        avail_consultants.append("Antigravity (/agy)")
+    table.add_row(
+        "Consultants",
+        "[green]READY[/green]" if avail_consultants else "[dim]NONE[/dim]",
+        ", ".join(avail_consultants) if avail_consultants else "Install claude or agy CLI to enable",
+    )
     console.print(table)
 
     if ok_ollama:
@@ -512,6 +529,31 @@ def _make_approval_handler(
                     _save_allowlist(prefixes, blocked)
                     console.print(f"[green]Added '{suggested}' to pre-approved commands.[/green]")
                     return True
+                return ans in ("y", "yes")
+
+            if name in ("ask_claude", "ask_antigravity"):
+                label = "Claude Code" if name == "ask_claude" else "Antigravity"
+                mode = str(args.get("mode") or ("advisory" if name == "ask_claude" else "plan"))
+                model_hint = f" | model: {args.get('model', 'sonnet')}" if name == "ask_claude" else ""
+                prompt_text = str(args.get("prompt", "")).strip()
+                preview = prompt_text[:1000] + ("\n... [truncated]" if len(prompt_text) > 1000 else "")
+                body = Text()
+                body.append("Agent:  ", style="bold")
+                body.append(f"{label} (mode: {mode}{model_hint})\n")
+                body.append("Folder: ", style="bold")
+                body.append(f"{agent.cwd}\n")
+                body.append("Note:   ", style="bold yellow")
+                body.append("Uses your cloud quota for this agent.\n\n", style="yellow")
+                body.append("Prompt:\n", style="bold")
+                body.append(preview)
+                console.print(
+                    Panel(
+                        body,
+                        title=f"[bold magenta]Approval Required: Enlist {label}[/bold magenta]",
+                        border_style="magenta",
+                    )
+                )
+                ans = console.input(f"[bold yellow]Send this to {label}? [y/N]: [/bold yellow]").strip().lower()
                 return ans in ("y", "yes")
 
             return False
@@ -811,6 +853,9 @@ def _repl(
                     "  /remember <fact>         Save a persistent fact across all future sessions\n"
                     "  /memory                  View persistent cross-session memory\n"
                     "  /forget <# or keyword>   Remove a persistent memory item (--all to clear)\n"
+                    "\n[bold]Consult Cloud Agents:[/bold]\n"
+                    "  /claude [flags] <prompt> Ask Claude Code directly (--readonly or --agent; default advisory)\n"
+                    "  /agy [flags] <prompt>    Ask Antigravity directly (--auto for edits; default plan)\n"
                     "\n[bold]Models, Search & Safety:[/bold]\n"
                     "  /model <name>            Switch Ollama model\n"
                     "  /models                  List installed models, capabilities & notes\n"
@@ -1088,6 +1133,84 @@ def _repl(
                     console.print(f"[red]{res['error']}[/red]")
                 else:
                     console.print(Panel(res["content"][:2000], title=res.get("title", arg)))
+                continue
+            elif cmd == "/claude":
+                if not arg:
+                    console.print("Usage: /claude [--readonly|--agent] <question for Claude Code>")
+                    continue
+                c_mode = "advisory"
+                c_prompt = arg
+                if c_prompt.startswith("--readonly "):
+                    c_mode = "readonly"
+                    c_prompt = c_prompt[len("--readonly "):].strip()
+                elif c_prompt.startswith("--agent "):
+                    c_mode = "agent"
+                    c_prompt = c_prompt[len("--agent "):].strip()
+                with console.status(f"[magenta]Consulting Claude Code ({c_mode})...[/magenta]", spinner="dots"):
+                    res = consult_claude(c_prompt, cwd=agent.cwd, mode=c_mode)
+                if res.get("error"):
+                    console.print(f"[red]Claude Code error:[/red] {res['error']}")
+                else:
+                    reply = res.get("response", "")
+                    console.print(
+                        Panel(
+                            Markdown(reply or "_(empty)_"),
+                            title=f"Claude Code ({res['mode']}/{res['model']}, {res['elapsed_s']}s)",
+                            border_style="magenta",
+                        )
+                    )
+                    agent.messages.append({"role": "user", "content": f"[Consulted Claude Code ({c_mode})]: {c_prompt}"})
+                    agent.messages.append({"role": "assistant", "content": f"[Claude Code reply]:\n{reply}"})
+                    if not current_session_id:
+                        current_session_id = session_store.make_new_id(c_prompt)
+                        current_session_name = current_session_id
+                    session_store.save(
+                        session_id=current_session_id,
+                        messages=agent.messages,
+                        model=agent.model,
+                        think=agent.think,
+                        name=current_session_name,
+                        sources=agent.last_sources,
+                    )
+                continue
+            elif cmd in ("/agy", "/antigravity"):
+                if not arg:
+                    console.print("Usage: /agy [--auto] <question for Antigravity>")
+                    continue
+                a_mode = "plan"
+                a_prompt = arg
+                if a_prompt.startswith("--auto "):
+                    a_mode = "auto"
+                    a_prompt = a_prompt[len("--auto "):].strip()
+                elif a_prompt.startswith("--accept-edits "):
+                    a_mode = "accept-edits"
+                    a_prompt = a_prompt[len("--accept-edits "):].strip()
+                with console.status(f"[magenta]Consulting Antigravity ({a_mode})...[/magenta]", spinner="dots"):
+                    res = consult_antigravity(a_prompt, cwd=agent.cwd, mode=a_mode)
+                if res.get("error"):
+                    console.print(f"[red]Antigravity error:[/red] {res['error']}")
+                else:
+                    reply = res.get("response", "")
+                    console.print(
+                        Panel(
+                            Markdown(reply or "_(empty)_"),
+                            title=f"Antigravity ({res['mode']}, {res['elapsed_s']}s)",
+                            border_style="cyan",
+                        )
+                    )
+                    agent.messages.append({"role": "user", "content": f"[Consulted Antigravity ({a_mode})]: {a_prompt}"})
+                    agent.messages.append({"role": "assistant", "content": f"[Antigravity reply]:\n{reply}"})
+                    if not current_session_id:
+                        current_session_id = session_store.make_new_id(a_prompt)
+                        current_session_name = current_session_id
+                    session_store.save(
+                        session_id=current_session_id,
+                        messages=agent.messages,
+                        model=agent.model,
+                        think=agent.think,
+                        name=current_session_name,
+                        sources=agent.last_sources,
+                    )
                 continue
             elif cmd == "/download":
                 dl_parts = arg.split(maxsplit=1)

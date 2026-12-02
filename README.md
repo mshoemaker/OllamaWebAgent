@@ -8,6 +8,7 @@ Gives your local **Ollama** models a Claude Code / Antigravity-style terminal ex
 - **Live Streaming & Context Management:** Streams rendered Markdown live as tokens generate, tracks context window usage (`Ctx: X / 32.8k`), and includes `/compact` to summarize long sessions.
 - **Safe Downloads & Pre-Approved Commands:** `download_file` and `run_command` with `[y/N/a]` approval, a Gemini-style `approved_commands.json` allowlist, and anti-chaining guards.
 - **Resumable Sessions & Persistent Memory:** Auto-saved sessions (`ollama-web -r`, `/save`, `/sessions`, `/resume`) plus cross-session memory (`/remember`, `/memory`, `save_memory`).
+- **Enlist Claude Code or Antigravity:** Ask Ollama to consult Claude Code (`ask_claude`) or Antigravity (`ask_antigravity`) with `[y/N]` quota-safe approval, or call them directly via `/claude <prompt>` and `/agy <prompt>`.
 
 ## Quick Start
 
@@ -53,6 +54,11 @@ ollama-web --status
 - `/delete <name or #>` — delete a saved conversation
 - `/remember <fact>` — save a persistent cross-session fact (`memory.json`)
 - `/memory` / `/forget <# or keyword>` — view or remove persistent memory
+
+### Consult Cloud Agents
+- `/claude [--readonly|--agent] <prompt>` — consult Claude Code directly (default `advisory`) and inject the reply into your chat
+- `/agy [--auto] <prompt>` (alias `/antigravity`) — consult Antigravity directly (default `plan`) and inject the reply into your chat
+- Or ask Ollama in plain English (*"Ask Claude to review this"* / *"Ask Antigravity how to fix this"*) — Ollama will prompt `[y/N]` before calling them.
 
 ### Models, Search & Safety
 - `/model <name>` / `/models` / `/note <model> <comment>` — switch models and edit "Best Used For" notes
