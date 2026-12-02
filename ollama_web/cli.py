@@ -604,7 +604,7 @@ def _print_status(console: Console, agent: OllamaWebAgent) -> None:
     )
     table.add_row(
         "SearXNG",
-        "[green]OK[/green]" if ok_sx else "[yellow]OFFLINE (DDG fallback active)[/yellow]"
+        "[green]OK[/green]" if ok_sx else "[yellow]OFFLINE (DDG / curl fallback active)[/yellow]"
         if agent.toolbox.allow_ddg_fallback
         else "[red]DOWN[/red]",
         msg_sx,
@@ -1148,7 +1148,7 @@ def _repl(
     backend_badge = (
         "[green]SearXNG (local)[/green]"
         if ok_sx
-        else "[yellow]DuckDuckGo fallback (SearXNG offline)[/yellow]"
+        else "[yellow]DDG / curl fallback (SearXNG offline)[/yellow]"
         if agent.toolbox.allow_ddg_fallback
         else "[red]SearXNG OFFLINE[/red]"
     )

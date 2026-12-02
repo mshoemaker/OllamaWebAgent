@@ -1,4 +1,4 @@
-"""Web search (SearXNG + optional DuckDuckGo fallback) and clean webpage fetching."""
+"""Web search (SearXNG + DuckDuckGo + Windows curl/SSPI RSS fallback) and clean webpage fetching."""
 
 from __future__ import annotations
 
@@ -7,14 +7,16 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import warnings
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 
 import httpx
 
@@ -211,8 +213,252 @@ def _is_safe_public_url(url: str) -> tuple[bool, str]:
     return True, ""
 
 
+_CURL_META_MARKER = "__OLLAMA_WEB_CURL_META__"
+
+
+def _has_proxy_env() -> bool:
+    """Return True if an HTTP(S)/ALL proxy environment variable is configured."""
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        if (os.environ.get(key) or "").strip():
+            return True
+    return False
+
+
+def _is_proxy_auth_error(exc: Exception | str) -> bool:
+    """Return True if an error indicates proxy authentication failure (HTTP 407 / NTLM / Negotiate)."""
+    low = str(exc).lower()
+    return (
+        "407" in low
+        or "authenticationrequired" in low
+        or "proxy authentication" in low
+        or "proxy connect failed" in low
+    )
+
+
+def _find_curl_exe() -> str | None:
+    """Locate curl, preferring Windows System32 curl.exe (built with Schannel + SSPI)."""
+    if os.name == "nt":
+        sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        win_curl = Path(sys_root) / "System32" / "curl.exe"
+        if win_curl.is_file():
+            return str(win_curl)
+    return shutil.which("curl.exe") or shutil.which("curl")
+
+
+def _extract_charset(content_type: str) -> str:
+    """Extract charset from a Content-Type header, defaulting to utf-8."""
+    m = re.search(r"charset=([A-Za-z0-9._-]+)", content_type or "", flags=re.IGNORECASE)
+    return m.group(1).strip() if m else "utf-8"
+
+
+def _curl_get(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: float = 20.0,
+    use_proxy_sspi: bool | None = None,
+) -> tuple[int, str, str, bytes]:
+    """Fetch a URL via system curl, using Windows SSPI (--proxy-anyauth -U :) when a proxy is configured."""
+    curl_bin = _find_curl_exe()
+    if not curl_bin:
+        raise RuntimeError("System curl executable not found.")
+
+    want_sspi = _has_proxy_env() if use_proxy_sspi is None else bool(use_proxy_sspi)
+    max_time = max(3, int(round(timeout)))
+    connect_timeout = min(15, max_time)
+
+    cmd = [
+        curl_bin,
+        "-sS",
+        "-L",
+        "--max-redirs",
+        "10",
+        "--connect-timeout",
+        str(connect_timeout),
+        "--max-time",
+        str(max_time),
+    ]
+    if want_sspi:
+        cmd.extend(["--proxy-anyauth", "-U", ":"])
+
+    hdrs = headers or {"User-Agent": USER_AGENT}
+    for k, v in hdrs.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+
+    cmd.extend([
+        "-w",
+        f"\n{_CURL_META_MARKER}%{{http_code}}\t%{{url_effective}}\t%{{content_type}}",
+        "--",
+        url,
+    ])
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        timeout=max_time + 10,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"curl exited with code {proc.returncode}: {err_msg or 'request failed'}")
+
+    raw = proc.stdout or b""
+    marker_bytes = f"\n{_CURL_META_MARKER}".encode("ascii")
+    idx = raw.rfind(marker_bytes)
+    if idx == -1:
+        raise RuntimeError("curl output missing response metadata.")
+
+    body = raw[:idx]
+    meta_str = raw[idx + len(marker_bytes) :].decode("utf-8", errors="replace").strip()
+    parts = meta_str.split("\t")
+    status_code = int(parts[0]) if parts and parts[0].isdigit() else 0
+    final_url = parts[1].strip() if len(parts) > 1 and parts[1].strip() else url
+    content_type = parts[2].strip() if len(parts) > 2 else ""
+
+    if status_code >= 400 or status_code == 0:
+        raise RuntimeError(f"HTTP {status_code} fetching {final_url}")
+
+    return status_code, final_url, content_type, body
+
+
+def _curl_download(
+    url: str,
+    temp_path: Path,
+    headers: dict[str, str] | None = None,
+    timeout: float = 120.0,
+    max_bytes: int = 500 * 1024 * 1024,
+    use_proxy_sspi: bool | None = None,
+) -> tuple[str, str, int, str]:
+    """Download a URL to temp_path via system curl and return (final_url, content_type, total_bytes, sha256)."""
+    curl_bin = _find_curl_exe()
+    if not curl_bin:
+        raise RuntimeError("System curl executable not found.")
+
+    want_sspi = _has_proxy_env() if use_proxy_sspi is None else bool(use_proxy_sspi)
+    max_time = max(10, int(round(timeout)))
+
+    cmd = [
+        curl_bin,
+        "-sS",
+        "-L",
+        "--fail",
+        "--max-redirs",
+        "10",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        str(max_time),
+        "--max-filesize",
+        str(max_bytes),
+    ]
+    if want_sspi:
+        cmd.extend(["--proxy-anyauth", "-U", ":"])
+
+    hdrs = headers or {"User-Agent": USER_AGENT}
+    for k, v in hdrs.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+
+    cmd.extend([
+        "-o",
+        str(temp_path),
+        "-w",
+        "%{http_code}\t%{url_effective}\t%{content_type}",
+        "--",
+        url,
+    ])
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        timeout=max_time + 15,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"curl download failed (code {proc.returncode}): {err_msg or 'request failed'}")
+
+    meta_str = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+    parts = meta_str.split("\t")
+    final_url = parts[1].strip() if len(parts) > 1 and parts[1].strip() else url
+    content_type = parts[2].strip() if len(parts) > 2 else ""
+
+    if not temp_path.exists():
+        raise RuntimeError("curl download produced no file.")
+
+    total_bytes = temp_path.stat().st_size
+    if total_bytes > max_bytes:
+        raise ValueError(f"Download exceeded max limit ({max_bytes // (1024 * 1024)} MB).")
+
+    hasher = hashlib.sha256()
+    with temp_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+
+    return final_url, content_type, total_bytes, hasher.hexdigest()
+
+
+def _unwrap_bing_news_url(url: str) -> str:
+    """Extract the real publisher URL from a Bing News RSS apiclick redirect link."""
+    parsed = urlparse(url)
+    if "bing.com" in (parsed.hostname or "").lower() and "apiclick" in parsed.path.lower():
+        target = parse_qs(parsed.query).get("url", [""])[0]
+        if target.startswith(("http://", "https://")):
+            return target
+    return url
+
+
+def _clean_rss_snippet(raw_desc: str) -> str:
+    """Strip HTML tags and normalize whitespace in an RSS item description."""
+    text = (raw_desc or "").strip()
+    if "<" in text and ">" in text:
+        try:
+            text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+        except Exception:
+            pass
+    return re.sub(r"\s+", " ", text).strip()[:500]
+
+
+def _parse_rss_results(
+    xml_bytes: bytes,
+    engine_name: str,
+    max_results: int = 8,
+    unwrap_bing_news: bool = False,
+) -> list[SearchResult]:
+    """Parse standard RSS 2.0 XML into SearchResult items."""
+    text = xml_bytes.decode("utf-8", errors="replace").strip()
+    if not text:
+        return []
+    root = ET.fromstring(text)
+    results: list[SearchResult] = []
+    seen_urls: set[str] = set()
+    for item in root.findall(".//item"):
+        link = (item.findtext("link") or "").strip()
+        if not link:
+            continue
+        if unwrap_bing_news:
+            link = _unwrap_bing_news_url(link)
+        if link in seen_urls:
+            continue
+        seen_urls.add(link)
+        title = re.sub(r"\s+", " ", (item.findtext("title") or link).strip())
+        snippet = _clean_rss_snippet(item.findtext("description") or "")
+        pub_date = (item.findtext("pubDate") or "").strip()
+        results.append(
+            SearchResult(
+                title=title,
+                url=link,
+                snippet=snippet,
+                engines=[engine_name],
+                published_date=pub_date,
+            )
+        )
+        if len(results) >= max_results:
+            break
+    return results
+
+
 class WebToolbox:
-    """Provides web_search, news_search, and fetch_webpage backed by local SearXNG."""
+    """Provides web_search, news_search, and fetch_webpage backed by SearXNG, DDG, and curl/SSPI RSS."""
 
     def __init__(
         self,
@@ -223,6 +469,7 @@ class WebToolbox:
         self.searxng_url = searxng_url.rstrip("/")
         self.allow_ddg_fallback = allow_ddg_fallback
         self.timeout = timeout
+        self._proxy_auth_required = False
 
     def check_searxng(self) -> tuple[bool, str]:
         """Return (is_healthy, detail_message) for the local SearXNG instance."""
@@ -326,6 +573,94 @@ class WebToolbox:
                 )
         return results
 
+    def _search_curl(
+        self,
+        query: str,
+        news: bool = False,
+        time_range: str = "",
+        max_results: int = 8,
+    ) -> list[SearchResult]:
+        """Search via Bing Web/News RSS and Google News RSS using system curl (with Windows SSPI if proxied)."""
+        q_enc = quote_plus(query)
+        tr = (time_range or "").strip().lower()
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+        if news:
+            results: list[SearchResult] = []
+            seen: set[str] = set()
+            errors: list[str] = []
+
+            # 1) Bing News RSS (gives direct publisher URLs via url= unwrap)
+            try:
+                _, _, _, body = _curl_get(
+                    f"https://www.bing.com/news/search?q={q_enc}&format=rss",
+                    headers=headers,
+                    timeout=self.timeout,
+                )
+                for item in _parse_rss_results(
+                    body,
+                    engine_name="bing-news-rss",
+                    max_results=max_results,
+                    unwrap_bing_news=True,
+                ):
+                    if item.url not in seen:
+                        seen.add(item.url)
+                        results.append(item)
+            except Exception as exc:
+                errors.append(f"Bing News RSS: {exc}")
+
+            # 2) Google News RSS (broad coverage + time filters)
+            if len(results) < max_results:
+                when_map = {"day": "1d", "week": "7d", "month": "30d", "year": "1y"}
+                gn_query = f"{query} when:{when_map[tr]}" if tr in when_map else query
+                gn_url = (
+                    f"https://news.google.com/rss/search?q={quote_plus(gn_query)}"
+                    "&hl=en-US&gl=US&ceid=US:en"
+                )
+                try:
+                    _, _, _, body = _curl_get(gn_url, headers=headers, timeout=self.timeout)
+                    for item in _parse_rss_results(
+                        body,
+                        engine_name="google-news-rss",
+                        max_results=max_results - len(results),
+                    ):
+                        if item.url not in seen:
+                            seen.add(item.url)
+                            results.append(item)
+                except Exception as exc:
+                    errors.append(f"Google News RSS: {exc}")
+
+            if not results and errors:
+                raise RuntimeError("; ".join(errors))
+            return results[:max_results]
+
+        # General web search: Bing Web RSS
+        bing_time_map = {"day": "ez1", "week": "ez2", "month": "ez3"}
+        base_url = f"https://www.bing.com/search?q={q_enc}&format=rss"
+        urls_to_try = (
+            [f"{base_url}&filters=ex1%3a%22{bing_time_map[tr]}%22", base_url]
+            if tr in bing_time_map
+            else [base_url]
+        )
+
+        last_exc: Exception | None = None
+        for url in urls_to_try:
+            try:
+                _, _, _, body = _curl_get(url, headers=headers, timeout=self.timeout)
+                results = _parse_rss_results(body, engine_name="bing-rss", max_results=max_results)
+                if results:
+                    return results
+            except Exception as exc:
+                last_exc = exc
+
+        if last_exc is not None:
+            raise last_exc
+        return []
+
     def search(
         self,
         query: str,
@@ -333,14 +668,17 @@ class WebToolbox:
         time_range: str = "",
         max_results: int = 8,
     ) -> dict[str, Any]:
-        """Run a web search via SearXNG (with optional DDG fallback)."""
+        """Run a web search via SearXNG (with DDG and curl/SSPI RSS fallbacks)."""
         query = (query or "").strip()
         if not query:
             return {"error": "Search query cannot be empty.", "results": []}
 
         max_results = max(1, min(int(max_results or 8), 15))
+        is_news = "news" in (categories or "").lower()
         backend = "searxng"
         note = ""
+        searx_err: str | None = None
+        results: list[SearchResult] = []
 
         try:
             results = self._search_searxng(
@@ -349,39 +687,70 @@ class WebToolbox:
                 time_range=time_range,
                 max_results=max_results,
             )
-            # If SearXNG is reachable but returned 0 results (e.g. upstream hiccup), try fallback if enabled
-            if not results and self.allow_ddg_fallback:
-                fallback = self._search_ddg(
-                    query=query,
-                    news=("news" in categories),
-                    time_range=time_range,
-                    max_results=max_results,
-                )
-                if fallback:
-                    results = fallback
-                    backend = "duckduckgo-fallback"
-                    note = "SearXNG returned 0 results; used DuckDuckGo fallback."
         except Exception as exc:
+            searx_err = str(exc)
             if not self.allow_ddg_fallback:
                 return {
                     "error": f"SearXNG search failed: {exc}. Start SearXNG with start-searxng.ps1.",
                     "backend": "searxng",
                     "results": [],
                 }
-            try:
-                results = self._search_ddg(
-                    query=query,
-                    news=("news" in categories),
-                    time_range=time_range,
-                    max_results=max_results,
-                )
-                backend = "duckduckgo-fallback"
-                note = f"SearXNG unreachable ({exc}); used DuckDuckGo fallback."
-            except Exception as ddg_exc:
-                return {
-                    "error": f"Both SearXNG ({exc}) and DuckDuckGo fallback ({ddg_exc}) failed.",
-                    "results": [],
-                }
+
+        if not results and self.allow_ddg_fallback:
+            ddg_err: str | None = None
+            skip_ddg = self._proxy_auth_required and _has_proxy_env()
+            if not skip_ddg:
+                try:
+                    ddg_results = self._search_ddg(
+                        query=query,
+                        news=is_news,
+                        time_range=time_range,
+                        max_results=max_results,
+                    )
+                    if ddg_results:
+                        results = ddg_results
+                        backend = "duckduckgo-fallback"
+                        note = (
+                            f"SearXNG unreachable ({searx_err}); used DuckDuckGo fallback."
+                            if searx_err
+                            else "SearXNG returned 0 results; used DuckDuckGo fallback."
+                        )
+                except Exception as exc:
+                    ddg_err = str(exc)
+                    if _is_proxy_auth_error(exc):
+                        self._proxy_auth_required = True
+
+            if not results:
+                try:
+                    curl_results = self._search_curl(
+                        query=query,
+                        news=is_news,
+                        time_range=time_range,
+                        max_results=max_results,
+                    )
+                    if curl_results:
+                        results = curl_results
+                        proxied = _has_proxy_env()
+                        backend = "curl-sspi-rss" if proxied else "curl-rss"
+                        if self._proxy_auth_required and proxied:
+                            note = "Corporate proxy required Windows SSPI auth; used curl RSS fallback."
+                        elif ddg_err:
+                            note = f"Used curl RSS fallback after DuckDuckGo failed ({ddg_err})."
+                        elif searx_err:
+                            note = f"SearXNG unreachable ({searx_err}); used curl RSS fallback."
+                        else:
+                            note = "Used curl RSS fallback."
+                except Exception as curl_exc:
+                    parts = []
+                    if searx_err:
+                        parts.append(f"SearXNG ({searx_err})")
+                    if ddg_err:
+                        parts.append(f"DuckDuckGo ({ddg_err})")
+                    parts.append(f"curl RSS ({curl_exc})")
+                    return {
+                        "error": f"All search backends failed: {'; '.join(parts)}.",
+                        "results": [],
+                    }
 
         payload: dict[str, Any] = {
             "query": query,
@@ -407,19 +776,51 @@ class WebToolbox:
             "Accept-Language": "en-US,en;q=0.9",
         }
 
+        encoding = "utf-8"
+        use_curl_first = self._proxy_auth_required and _has_proxy_env()
         try:
-            with httpx.Client(
-                timeout=httpx.Timeout(30.0, connect=15.0),
-                follow_redirects=True,
-                headers=headers,
-            ) as client:
-                resp = client.get(url)
-                resp.raise_for_status()
-                final_url = str(resp.url)
-                content_type = (resp.headers.get("content-type") or "").lower()
-                raw_bytes = resp.content
+            if use_curl_first:
+                _, final_url, raw_ct, raw_bytes = _curl_get(url, headers=headers, timeout=30.0)
+                content_type = raw_ct.lower()
+                encoding = _extract_charset(raw_ct)
+            else:
+                with httpx.Client(
+                    timeout=httpx.Timeout(30.0, connect=15.0),
+                    follow_redirects=True,
+                    headers=headers,
+                ) as client:
+                    resp = client.get(url)
+                    resp.raise_for_status()
+                    final_url = str(resp.url)
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    encoding = resp.encoding or _extract_charset(content_type)
+                    raw_bytes = resp.content
         except Exception as exc:
-            return {"url": url, "error": f"Failed to fetch page: {exc}"}
+            should_retry_curl = (
+                not use_curl_first
+                and (
+                    _is_proxy_auth_error(exc)
+                    or (_has_proxy_env() and isinstance(exc, (httpx.ProxyError, httpx.ConnectError)))
+                )
+            )
+            if should_retry_curl:
+                if _is_proxy_auth_error(exc):
+                    self._proxy_auth_required = True
+                try:
+                    _, final_url, raw_ct, raw_bytes = _curl_get(url, headers=headers, timeout=30.0)
+                    content_type = raw_ct.lower()
+                    encoding = _extract_charset(raw_ct)
+                except Exception as curl_exc:
+                    return {
+                        "url": url,
+                        "error": f"Failed to fetch page (httpx: {exc}; curl: {curl_exc})",
+                    }
+            else:
+                return {"url": url, "error": f"Failed to fetch page: {exc}"}
+
+        ok_final, reason_final = _is_safe_public_url(final_url)
+        if not ok_final:
+            return {"url": final_url, "error": reason_final}
 
         # Online PDF extraction
         if "application/pdf" in content_type or final_url.lower().split("?")[0].endswith(".pdf"):
@@ -446,7 +847,7 @@ class WebToolbox:
             except Exception as exc:
                 return {"url": final_url, "error": f"Failed to parse PDF: {exc}"}
 
-        raw_text = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
+        raw_text = raw_bytes.decode(encoding or "utf-8", errors="replace")
 
         # JSON / plain text responses
         if "application/json" in content_type:
@@ -581,28 +982,62 @@ class WebToolbox:
         headers = {"User-Agent": USER_AGENT}
         hasher = hashlib.sha256()
         total_bytes = 0
+        sha256_hex = ""
+        use_curl_first = self._proxy_auth_required and _has_proxy_env()
 
         try:
-            with httpx.Client(
-                timeout=httpx.Timeout(120.0, connect=15.0),
-                follow_redirects=True,
-                headers=headers,
-            ) as client:
-                with client.stream("GET", url) as resp:
-                    resp.raise_for_status()
-                    final_url = str(resp.url)
-                    content_type = resp.headers.get("content-type", "")
-                    with temp_path.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=65536):
-                            if not chunk:
-                                continue
-                            total_bytes += len(chunk)
-                            if total_bytes > max_bytes:
-                                raise ValueError(
-                                    f"Download exceeded max limit ({max_bytes // (1024 * 1024)} MB)."
-                                )
-                            fh.write(chunk)
-                            hasher.update(chunk)
+            if use_curl_first:
+                final_url, content_type, total_bytes, sha256_hex = _curl_download(
+                    url,
+                    temp_path=temp_path,
+                    headers=headers,
+                    timeout=120.0,
+                    max_bytes=max_bytes,
+                )
+            else:
+                try:
+                    with httpx.Client(
+                        timeout=httpx.Timeout(120.0, connect=15.0),
+                        follow_redirects=True,
+                        headers=headers,
+                    ) as client:
+                        with client.stream("GET", url) as resp:
+                            resp.raise_for_status()
+                            final_url = str(resp.url)
+                            content_type = resp.headers.get("content-type", "")
+                            with temp_path.open("wb") as fh:
+                                for chunk in resp.iter_bytes(chunk_size=65536):
+                                    if not chunk:
+                                        continue
+                                    total_bytes += len(chunk)
+                                    if total_bytes > max_bytes:
+                                        raise ValueError(
+                                            f"Download exceeded max limit ({max_bytes // (1024 * 1024)} MB)."
+                                        )
+                                    fh.write(chunk)
+                                    hasher.update(chunk)
+                    sha256_hex = hasher.hexdigest()
+                except Exception as exc:
+                    should_retry_curl = _is_proxy_auth_error(exc) or (
+                        _has_proxy_env() and isinstance(exc, (httpx.ProxyError, httpx.ConnectError))
+                    )
+                    if not should_retry_curl:
+                        raise
+                    if _is_proxy_auth_error(exc):
+                        self._proxy_auth_required = True
+                    if temp_path.exists():
+                        temp_path.unlink()
+                    final_url, content_type, total_bytes, sha256_hex = _curl_download(
+                        url,
+                        temp_path=temp_path,
+                        headers=headers,
+                        timeout=120.0,
+                        max_bytes=max_bytes,
+                    )
+
+            ok_final, reason_final = _is_safe_public_url(final_url)
+            if not ok_final:
+                raise ValueError(reason_final)
 
             os.replace(temp_path, target)
         except Exception as exc:
@@ -619,7 +1054,7 @@ class WebToolbox:
             "path": str(target),
             "bytes": total_bytes,
             "content_type": content_type,
-            "sha256": hasher.hexdigest(),
+            "sha256": sha256_hex,
         }
 
     def run_command(
