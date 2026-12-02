@@ -18,7 +18,8 @@
     "python --version",
     "node --version",
     "docker ps",
-    "nvidia-smi"
+    "nvidia-smi",
+    "powershell"
   ],
   "always_prompt_substrings": [
     "|",

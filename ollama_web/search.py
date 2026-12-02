@@ -375,7 +375,7 @@ class WebToolbox:
 
         try:
             with httpx.Client(
-                timeout=self.timeout,
+                timeout=httpx.Timeout(30.0, connect=15.0),
                 follow_redirects=True,
                 headers=headers,
             ) as client:
@@ -383,9 +383,36 @@ class WebToolbox:
                 resp.raise_for_status()
                 final_url = str(resp.url)
                 content_type = (resp.headers.get("content-type") or "").lower()
-                raw_text = resp.text
+                raw_bytes = resp.content
         except Exception as exc:
             return {"url": url, "error": f"Failed to fetch page: {exc}"}
+
+        # Online PDF extraction
+        if "application/pdf" in content_type or final_url.lower().split("?")[0].endswith(".pdf"):
+            if len(raw_bytes) > 25 * 1024 * 1024:
+                return {
+                    "url": final_url,
+                    "error": "PDF exceeds 25 MB inline reading limit; use download_file to save it locally.",
+                }
+            try:
+                from .workspace import extract_pdf_text_from_bytes
+
+                pdf_text, pages, truncated = extract_pdf_text_from_bytes(
+                    raw_bytes, max_chars=max_chars
+                )
+                return {
+                    "url": final_url,
+                    "title": Path(urlparse(final_url).path).name or final_url,
+                    "type": "pdf",
+                    "pages": pages,
+                    "content": pdf_text
+                    or "(No selectable text found in PDF; it may be scanned images.)",
+                    "truncated": truncated,
+                }
+            except Exception as exc:
+                return {"url": final_url, "error": f"Failed to parse PDF: {exc}"}
+
+        raw_text = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
 
         # JSON / plain text responses
         if "application/json" in content_type:
@@ -407,12 +434,6 @@ class WebToolbox:
                 "title": final_url,
                 "content": cleaned[:max_chars],
                 "truncated": len(cleaned) > max_chars,
-            }
-
-        if "application/pdf" in content_type:
-            return {
-                "url": final_url,
-                "error": "Target URL is a binary PDF; try searching for an HTML version or summary.",
             }
 
         # Extract title & candidate download/file links via BeautifulSoup

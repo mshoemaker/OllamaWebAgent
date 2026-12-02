@@ -49,9 +49,13 @@ def _compact_messages_for_storage(messages: list[dict[str, Any]]) -> list[dict[s
             )
             continue
 
+        content_val = msg.get("content") or ""
+        if msg.get("images"):
+            img_n = len(msg["images"])
+            content_val = f"[{img_n} image(s) attached]\n{content_val}".strip()
         entry: dict[str, Any] = {
             "role": role,
-            "content": msg.get("content") or "",
+            "content": content_val,
         }
         if msg.get("tool_calls"):
             entry["tool_calls"] = msg["tool_calls"]

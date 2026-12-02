@@ -5,14 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from .agent import OllamaWebAgent, ToolEvent
 from .memory import MemoryStore, SessionStore
@@ -23,6 +26,12 @@ from .search import (
     is_high_risk_command,
     resolve_download_path,
     suggest_command_prefix,
+)
+from .workspace import (
+    encode_image_file,
+    grab_clipboard_image,
+    preview_edit_file,
+    preview_write_file,
 )
 
 DEFAULT_MODEL = os.environ.get("OLLAMA_WEB_MODEL", "qwen3.5:4b")
@@ -64,7 +73,6 @@ def _load_allowlist() -> tuple[list[str], list[str]]:
 
 def _save_allowlist(prefixes: list[str], blocked: list[str]) -> None:
     ALLOWLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
-    # Deduplicate preserving order
     seen: set[str] = set()
     clean: list[str] = []
     for p in prefixes:
@@ -111,7 +119,6 @@ def _describe_model(name: str, size_gb: float, notes: dict[str, str]) -> str:
     base = name.split(":")[0].lower()
     if base in notes:
         return notes[base]
-    # Sensible auto-hint for newly pulled models without a custom note yet
     if "coder" in base or "codellama" in base or "starcoder" in base:
         role = "Coding & debugging"
     elif "r1" in name.lower() or "deepseek" in base:
@@ -138,7 +145,17 @@ def _format_tool_label(name: str, args: dict[str, Any]) -> str:
         tr = args.get("time_range", "month")
         return f'News: "{q}" ({tr})'
     if name == "fetch_webpage":
-        return f"Read: {args.get('url', '')}"
+        return f"Read URL: {args.get('url', '')}"
+    if name == "read_file":
+        return f"Read File: {args.get('path', '')}"
+    if name == "list_files":
+        return f"List Files: {args.get('path', '.')}"
+    if name == "grep_files":
+        return f"Grep: \"{args.get('pattern', '')}\" in {args.get('path', '.')}"
+    if name == "write_file":
+        return f"Write File: {args.get('path', '')}"
+    if name == "edit_file":
+        return f"Edit File: {args.get('path', '')}"
     if name == "download_file":
         dest = args.get("destination") or "(current folder)"
         return f"Download: {args.get('url', '')} -> {dest}"
@@ -147,6 +164,33 @@ def _format_tool_label(name: str, args: dict[str, Any]) -> str:
     if name == "save_memory":
         return f"Remember: {args.get('fact', '')}"
     return f"{name}({args})"
+
+
+def _format_diff_text(diff_str: str) -> Text:
+    text = Text()
+    for line in diff_str.splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            text.append(line + "\n", style="bold dim")
+        elif line.startswith("@@"):
+            text.append(line + "\n", style="cyan")
+        elif line.startswith("+"):
+            text.append(line + "\n", style="green")
+        elif line.startswith("-"):
+            text.append(line + "\n", style="red")
+        else:
+            text.append(line + "\n")
+    return text
+
+
+def _format_ctx_badge(used: int, limit: int) -> str:
+    pct = min(999, int(round(100 * used / max(1, limit))))
+    used_k = f"{used / 1000:.1f}k" if used >= 1000 else str(used)
+    lim_k = f"{limit / 1000:.1f}k" if limit >= 1000 else str(limit)
+    if pct >= 85:
+        return f"[bold red]Ctx: {used_k}/{lim_k} ({pct}% — run /compact)[/bold red]"
+    if pct >= 70:
+        return f"[yellow]Ctx: {used_k}/{lim_k} ({pct}%)[/yellow]"
+    return f"Ctx: {used_k}/{lim_k} ({pct}%)"
 
 
 def _print_sessions(console: Console, store: SessionStore, active_id: str = "") -> None:
@@ -192,8 +236,25 @@ def _print_memory(console: Console, memory_store: MemoryStore) -> None:
     console.print(f"[dim]Manage with /remember <fact> or /forget <#> (stored in {memory_store.memory_file})[/dim]")
 
 
+def _print_context_info(console: Console, agent: OllamaWebAgent, memory_store: MemoryStore) -> None:
+    used = agent.estimated_ctx_tokens()
+    ctx_files = (
+        ", ".join(str(p) for p in agent.project_context_files)
+        if agent.project_context_files
+        else "(none found — add AGENTS.md, CLAUDE.md, or GEMINI.md)"
+    )
+    table = Table(title="Current Workspace & Context", show_header=True)
+    table.add_column("Field", style="cyan", no_wrap=True)
+    table.add_column("Value")
+    table.add_row("Working Dir", str(agent.cwd))
+    table.add_row("Project Docs", ctx_files)
+    table.add_row("Memory Facts", str(len(memory_store.list_items())))
+    table.add_row("Messages", str(len(agent.messages) - 1))
+    table.add_row("Context Window", _format_ctx_badge(used, agent.num_ctx))
+    console.print(table)
+
+
 def _print_resume_recap(console: Console, data: dict[str, Any]) -> None:
-    """Show the last 2 user/assistant exchanges so the user sees where they left off."""
     msgs = data.get("messages") or []
     exchanges: list[tuple[str, str]] = []
     for m in msgs:
@@ -268,10 +329,12 @@ def _print_status(console: Console, agent: OllamaWebAgent) -> None:
     table.add_row(
         "Local Actions",
         "[green]ENABLED[/green]" if agent.allow_actions else "[yellow]READ-ONLY[/yellow]",
-        f"download_file + run_command ({len(prefixes)} pre-approved command prefixes)"
+        f"write/edit_file, download_file, run_command ({len(prefixes)} pre-approved)"
         if agent.allow_actions
-        else "Downloads and shell commands disabled",
+        else "File writes, downloads, and shell commands disabled",
     )
+    proj_names = ", ".join(p.name for p in agent.project_context_files) or "none"
+    table.add_row("Workspace", "[cyan]CWD[/cyan]", f"{agent.cwd} (context: {proj_names})")
     console.print(table)
 
     if ok_ollama:
@@ -286,6 +349,7 @@ def _print_models(console: Console, agent: OllamaWebAgent) -> None:
     table.add_column("Size", justify="right", no_wrap=True)
     table.add_column("Tools", no_wrap=True)
     table.add_column("Think", no_wrap=True)
+    table.add_column("Vision", no_wrap=True)
     table.add_column("Best Used For")
 
     for m in models:
@@ -296,6 +360,7 @@ def _print_models(console: Console, agent: OllamaWebAgent) -> None:
             f"{m['size_gb']:.1f} GB",
             "[green]Yes[/green]" if m["supports_tools"] else "[red]No[/red]",
             "[green]Yes[/green]" if m["supports_thinking"] else "[dim]No[/dim]",
+            "[green]Yes[/green]" if m["supports_vision"] else "[dim]No[/dim]",
             note,
         )
     console.print(table)
@@ -318,11 +383,13 @@ def _print_sources(console: Console, sources: list[dict[str, str]]) -> None:
 
 def _make_approval_handler(
     console: Console,
-    status: Any | None,
+    agent: OllamaWebAgent,
+    pause_ui: Any,
+    resume_ui: Any,
     auto_yes: bool = False,
     non_interactive: bool = False,
 ):
-    """Build a human-in-the-loop approval callback with pre-approved command allowlist."""
+    """Build a human-in-the-loop approval callback with diff previews and allowlist."""
 
     def on_approval_needed(name: str, args: dict[str, Any]) -> bool:
         if name == "run_command":
@@ -342,10 +409,56 @@ def _make_approval_handler(
         if non_interactive or not sys.stdin.isatty():
             return False
 
-        if status is not None:
-            status.stop()
-
+        pause_ui()
         try:
+            if name == "write_file":
+                fpath, existed, diff_str = preview_write_file(
+                    str(args.get("path", "")),
+                    str(args.get("content", "")),
+                    agent.cwd,
+                )
+                header = Text()
+                header.append("File: ", style="bold")
+                header.append(f"{fpath}\n")
+                header.append(
+                    "Action: OVERWRITE existing file\n\n" if existed else "Action: CREATE new file\n\n",
+                    style="bold yellow" if existed else "bold green",
+                )
+                header.append_text(_format_diff_text(diff_str))
+                console.print(
+                    Panel(
+                        header,
+                        title="[bold yellow]Approval Required: Write File[/bold yellow]",
+                        border_style="yellow",
+                    )
+                )
+                ans = console.input("[bold yellow]Write this file? [y/N]: [/bold yellow]").strip().lower()
+                return ans in ("y", "yes")
+
+            if name == "edit_file":
+                fpath, count, diff_str, err = preview_edit_file(
+                    str(args.get("path", "")),
+                    str(args.get("target", "")),
+                    str(args.get("replacement", "")),
+                    agent.cwd,
+                )
+                if err:
+                    # Let the tool return the structured error cleanly without prompting
+                    return True
+                header = Text()
+                header.append("File: ", style="bold")
+                header.append(f"{fpath} ({count} replacement(s))\n\n")
+                header.append_text(_format_diff_text(diff_str))
+                console.print(
+                    Panel(
+                        header,
+                        title="[bold yellow]Approval Required: Edit File[/bold yellow]",
+                        border_style="yellow",
+                    )
+                )
+                ans = console.input("[bold yellow]Apply this edit? [y/N]: [/bold yellow]").strip().lower()
+                return ans in ("y", "yes")
+
             if name == "download_file":
                 url = str(args.get("url", ""))
                 target = resolve_download_path(url, str(args.get("destination", "")))
@@ -367,7 +480,7 @@ def _make_approval_handler(
 
             if name == "run_command":
                 command = str(args.get("command", ""))
-                cwd = str(args.get("cwd", "") or Path.cwd())
+                cwd_show = str(args.get("cwd", "") or agent.cwd)
                 timeout = int(args.get("timeout", 60) or 60)
                 high_risk = is_high_risk_command(command)
                 risk_banner = (
@@ -379,7 +492,7 @@ def _make_approval_handler(
                 console.print(
                     Panel(
                         f"[bold]Command:[/bold] {command}\n"
-                        f"[bold]Folder:[/bold]  {cwd}   [dim](timeout: {timeout}s)[/dim]{risk_banner}",
+                        f"[bold]Folder:[/bold]  {cwd_show}   [dim](timeout: {timeout}s)[/dim]{risk_banner}",
                         title="[bold red]Approval Required: Run Command[/bold red]"
                         if high_risk
                         else "[bold yellow]Approval Required: Run Command[/bold yellow]",
@@ -406,8 +519,7 @@ def _make_approval_handler(
             console.print("\n[dim]Action denied.[/dim]")
             return False
         finally:
-            if status is not None:
-                status.start()
+            resume_ui()
 
     return on_approval_needed
 
@@ -416,6 +528,7 @@ def _run_turn(
     console: Console,
     agent: OllamaWebAgent,
     prompt: str,
+    images: list[str] | None = None,
     plain: bool = False,
     as_json: bool = False,
     show_thinking: bool = False,
@@ -424,12 +537,14 @@ def _run_turn(
     if plain or as_json:
         approval_cb = _make_approval_handler(
             console=console,
-            status=None,
+            agent=agent,
+            pause_ui=lambda: None,
+            resume_ui=lambda: None,
             auto_yes=auto_yes,
             non_interactive=True,
         )
         try:
-            res = agent.ask(prompt, on_approval_needed=approval_cb)
+            res = agent.ask(prompt, images=images, on_approval_needed=approval_cb)
         except Exception as exc:
             if as_json:
                 print(json.dumps({"error": str(exc)}))
@@ -443,6 +558,8 @@ def _run_turn(
                     {
                         "model": res.model,
                         "elapsed_s": res.elapsed_s,
+                        "prompt_tokens": res.prompt_tokens,
+                        "eval_tokens": res.eval_tokens,
                         "answer": res.answer,
                         "sources": res.sources,
                         "tool_calls": [
@@ -465,48 +582,107 @@ def _run_turn(
         return 0
 
     status = console.status(f"[cyan]{agent.model}[/cyan] thinking...", spinner="dots")
+    live_box: dict[str, Any] = {"live": None, "buf": "", "status_active": False}
+
+    def start_spinner(msg: str) -> None:
+        if live_box["live"] is not None:
+            live_box["live"].stop()
+            live_box["live"] = None
+            live_box["buf"] = ""
+        status.update(msg)
+        if not live_box["status_active"]:
+            status.start()
+            live_box["status_active"] = True
+
+    def pause_ui() -> None:
+        if live_box["live"] is not None:
+            live_box["live"].stop()
+            live_box["live"] = None
+        if live_box["status_active"]:
+            status.stop()
+            live_box["status_active"] = False
+
+    def resume_ui() -> None:
+        if not live_box["status_active"]:
+            status.start()
+            live_box["status_active"] = True
+
     approval_cb = _make_approval_handler(
         console=console,
-        status=status,
+        agent=agent,
+        pause_ui=pause_ui,
+        resume_ui=resume_ui,
         auto_yes=auto_yes,
         non_interactive=False,
     )
 
     def on_thinking_start(step: int) -> None:
         if step == 1:
-            status.update(f"[cyan]{agent.model}[/cyan] planning research...")
+            start_spinner(f"[cyan]{agent.model}[/cyan] planning...")
         else:
-            status.update(f"[cyan]{agent.model}[/cyan] synthesizing (step {step})...")
+            start_spinner(f"[cyan]{agent.model}[/cyan] synthesizing (step {step})...")
 
     def on_tool_start(step: int, name: str, args: dict[str, Any]) -> None:
         label = _format_tool_label(name, args)
-        status.update(f"[yellow]{label}[/yellow]")
+        start_spinner(f"[yellow]{label}[/yellow]")
 
     def on_tool_done(ev: ToolEvent) -> None:
         label = _format_tool_label(ev.name, ev.arguments)
         console.print(f"  [dim]>[/dim] [yellow]{label}[/yellow] [dim]-> {ev.summary} ({ev.elapsed_s}s)[/dim]")
 
-    try:
-        with status:
-            res = agent.ask(
-                prompt,
-                on_tool_start=on_tool_start,
-                on_tool_done=on_tool_done,
-                on_thinking_start=on_thinking_start,
-                on_approval_needed=approval_cb,
+    def on_token(token: str) -> None:
+        if not live_box["buf"] and not token.strip():
+            return
+        if live_box["status_active"]:
+            status.stop()
+            live_box["status_active"] = False
+            console.print()
+        live_box["buf"] += token
+        if live_box["live"] is None:
+            live_box["live"] = Live(
+                Markdown(live_box["buf"]),
+                console=console,
+                refresh_per_second=12,
+                vertical_overflow="visible",
             )
+            live_box["live"].start()
+        else:
+            live_box["live"].update(Markdown(live_box["buf"]))
+
+    try:
+        res = agent.ask(
+            prompt,
+            images=images,
+            on_tool_start=on_tool_start,
+            on_tool_done=on_tool_done,
+            on_thinking_start=on_thinking_start,
+            on_approval_needed=approval_cb,
+            on_token=on_token,
+        )
     except Exception as exc:
+        pause_ui()
         console.print(f"[red]Error:[/red] {exc}")
         return 1
+    finally:
+        if live_box["live"] is not None:
+            live_box["live"].stop()
+            live_box["live"] = None
+        if live_box["status_active"]:
+            status.stop()
+            live_box["status_active"] = False
 
     if show_thinking and res.thinking:
         console.print(Panel(res.thinking, title="Thinking", border_style="dim"))
 
-    console.print()
-    console.print(Markdown(res.answer or "_(empty response)_"))
+    # If nothing streamed (e.g., empty response), print cleanly
+    if not live_box["buf"]:
+        console.print()
+        console.print(Markdown(res.answer or "_(empty response)_"))
+
+    ctx_badge = _format_ctx_badge(agent.estimated_ctx_tokens(), agent.num_ctx)
     console.print(
-        f"\n[dim]Model: {res.model} | Steps: {len(res.tool_events)} tool call(s) | "
-        f"Sources: {len(res.sources)} | Time: {res.elapsed_s}s[/dim]\n"
+        f"\n[dim]Model: {res.model} | Steps: {len(res.tool_events)} | "
+        f"Sources: {len(res.sources)} | {ctx_badge} | Time: {res.elapsed_s}s[/dim]\n"
     )
     return 0
 
@@ -527,6 +703,7 @@ def _repl(
     current_session_id: str | None = None
     current_session_name: str = ""
     resumed_data: dict[str, Any] | None = None
+    pending_images: list[tuple[str, str]] = []  # (base64, label)
 
     if resume_selector is not None:
         loaded = session_store.load(resume_selector)
@@ -559,14 +736,20 @@ def _repl(
     )
     mem_count = len(memory_store.list_items())
     session_count = len(session_store.list_sessions())
+    proj_badge = (
+        ", ".join(p.name for p in agent.project_context_files)
+        if agent.project_context_files
+        else "none"
+    )
 
     console.print(
         Panel.fit(
-            f"[bold cyan]Ollama Web Research Agent[/bold cyan]\n"
+            f"[bold cyan]Ollama Web & Workspace Agent[/bold cyan]\n"
             f"Model: [bold]{agent.model}[/bold] | Search: {backend_badge} | "
             f"Think: [bold]{'on' if agent.think else 'off'}[/bold] | Actions: {actions_badge}\n"
-            f"Memory: [bold]{mem_count}[/bold] fact(s) | Saved sessions: [bold]{session_count}[/bold]\n"
-            f"[dim]Type your question, or /help for commands (/save, /sessions, /resume, /remember, /models, /exit)[/dim]",
+            f"Dir: [bold]{agent.cwd}[/bold] (context: {proj_badge}) | "
+            f"Memory: [bold]{mem_count}[/bold] | Sessions: [bold]{session_count}[/bold]\n"
+            f"[dim]Type your question, or /help (/cd, /image, /paste, /compact, /save, /resume, /models, /exit)[/dim]",
             border_style="cyan",
         )
     )
@@ -577,8 +760,19 @@ def _repl(
     if not ok_ollama:
         console.print("[red]Warning:[/red] Ollama does not appear to be running at " + agent.ollama_url)
 
+    def _warn_if_no_vision() -> None:
+        caps = agent.model_capabilities(agent.model)
+        if caps and "vision" not in caps:
+            console.print(
+                f"[yellow]Note:[/yellow] '{agent.model}' does not advertise vision support. "
+                "Switch to a vision model with `/model qwen3.5:4b` or `/model gemma4:12b`."
+            )
+
     while True:
         try:
+            if pending_images:
+                labels = ", ".join(lbl for _, lbl in pending_images)
+                console.print(f"[magenta]Attached ({len(pending_images)}): {labels}[/magenta] [dim](/clear-images to drop)[/dim]")
             prompt = console.input("[bold green]you>[/bold green] ").strip()
         except (KeyboardInterrupt, EOFError):
             console.print("\n[dim]Bye![/dim]")
@@ -602,7 +796,14 @@ def _repl(
                 return 0
             if cmd == "/help":
                 console.print(
-                    "[bold]Commands:[/bold]\n"
+                    "[bold]Workspace & Vision:[/bold]\n"
+                    "  /cd <folder>             Switch working directory & auto-load CLAUDE.md/GEMINI.md/AGENTS.md\n"
+                    "  /context                 Show working directory, loaded project docs & context token usage\n"
+                    "  /compact                 Summarize conversation history to free up context window\n"
+                    "  /image <path> [question] Attach a local image (or immediately ask about it)\n"
+                    "  /paste [question]        Attach a Windows clipboard screenshot (or immediately ask about it)\n"
+                    "  /clear-images            Remove any queued image attachments\n"
+                    "\n[bold]Sessions & Memory:[/bold]\n"
                     "  /save [name]             Save/rename this conversation so you can resume it later\n"
                     "  /sessions                List saved conversations\n"
                     "  /resume [name or #]      Resume latest or chosen saved conversation\n"
@@ -610,27 +811,107 @@ def _repl(
                     "  /remember <fact>         Save a persistent fact across all future sessions\n"
                     "  /memory                  View persistent cross-session memory\n"
                     "  /forget <# or keyword>   Remove a persistent memory item (--all to clear)\n"
+                    "\n[bold]Models, Search & Safety:[/bold]\n"
                     "  /model <name>            Switch Ollama model\n"
                     "  /models                  List installed models, capabilities & notes\n"
                     "  /note <model> <comment>  Set/update the 'Best Used For' note for a model\n"
                     "  /allow [prefix]          View/add pre-approved commands (/allow --remove <prefix>)\n"
-                    "  /actions                 Toggle downloads & command execution on/off\n"
+                    "  /actions                 Toggle file writes, downloads & command execution on/off\n"
                     "  /think                   Toggle model thinking mode on/off\n"
                     "  /search <query>          Run a direct SearXNG search (no LLM)\n"
-                    "  /fetch <url>             Fetch & preview cleaned text from a URL\n"
+                    "  /fetch <url>             Fetch & preview cleaned text from a URL or online PDF\n"
                     "  /download <url> [dest]   Directly download a file to disk\n"
                     "  /sources                 Show sources from the last answer\n"
-                    "  /status                  Check Ollama & SearXNG health\n"
+                    "  /status                  Check Ollama, SearXNG & workspace health\n"
                     "  /clear                   Start a fresh new conversation\n"
                     "  /exit                    Quit"
                 )
                 continue
-            if cmd == "/save":
+            if cmd == "/cd":
+                if not arg:
+                    console.print(f"Current directory: [bold]{agent.cwd}[/bold]. Usage: /cd <folder>")
+                    continue
+                ok, info = agent.set_cwd(arg.strip('"').strip("'"))
+                if not ok:
+                    console.print(f"[red]{info}[/red]")
+                else:
+                    ctx_list = ", ".join(p.name for p in agent.project_context_files) or "none"
+                    console.print(
+                        f"[green]Changed directory to:[/green] [bold]{info}[/bold] "
+                        f"[dim](project context: {ctx_list})[/dim]"
+                    )
+                continue
+            if cmd == "/context":
+                _print_context_info(console, agent, memory_store)
+                continue
+            if cmd == "/compact":
+                with console.status(f"[cyan]{agent.model}[/cyan] compacting conversation...", spinner="dots"):
+                    ok, summary, before_n, after_n = agent.compact_history()
+                if not ok:
+                    console.print(f"[yellow]{summary}[/yellow]")
+                else:
+                    console.print(
+                        Panel(
+                            Markdown(summary),
+                            title=f"Compacted ({before_n} messages -> {after_n})",
+                            border_style="cyan",
+                        )
+                    )
+                    if current_session_id:
+                        session_store.save(
+                            session_id=current_session_id,
+                            messages=agent.messages,
+                            model=agent.model,
+                            think=agent.think,
+                            name=current_session_name,
+                            sources=agent.last_sources,
+                        )
+                continue
+            if cmd == "/clear-images":
+                pending_images.clear()
+                console.print("[dim]Cleared queued images.[/dim]")
+                continue
+            if cmd == "/image":
+                if not arg:
+                    console.print("Usage: /image <path_to_image> [optional question]")
+                    continue
+                try:
+                    tokens = shlex.split(arg, posix=False)
+                except ValueError:
+                    tokens = arg.split(maxsplit=1)
+                img_path = tokens[0].strip('"').strip("'")
+                follow_q = " ".join(tokens[1:]).strip() if len(tokens) > 1 else ""
+                try:
+                    b64, label = encode_image_file(img_path, agent.cwd)
+                except Exception as exc:
+                    console.print(f"[red]{exc}[/red]")
+                    continue
+                pending_images.append((b64, label))
+                _warn_if_no_vision()
+                if follow_q:
+                    prompt = follow_q
+                else:
+                    console.print(f"[green]Attached image:[/green] {label}. Type your question next.")
+                    continue
+            elif cmd == "/paste":
+                try:
+                    b64, label = grab_clipboard_image()
+                except Exception as exc:
+                    console.print(f"[red]{exc}[/red]")
+                    continue
+                pending_images.append((b64, label))
+                _warn_if_no_vision()
+                if arg:
+                    prompt = arg
+                else:
+                    console.print(f"[green]Attached clipboard image:[/green] {label}. Type your question next.")
+                    continue
+            elif cmd == "/save":
                 if len(agent.messages) <= 1:
                     console.print("[yellow]Nothing to save yet — ask a question first.[/yellow]")
                     continue
                 if arg:
-                    current_session_id, path = session_store.rename_or_save_as(
+                    current_session_id, _ = session_store.rename_or_save_as(
                         old_session_id=current_session_id,
                         new_name=arg,
                         messages=agent.messages,
@@ -647,7 +928,7 @@ def _repl(
                         )
                         current_session_id = session_store.make_new_id(first_user)
                         current_session_name = current_session_id
-                    path = session_store.save(
+                    session_store.save(
                         session_id=current_session_id,
                         messages=agent.messages,
                         model=agent.model,
@@ -660,10 +941,10 @@ def _repl(
                     f"[dim](resume with: ollama-web -r {current_session_id})[/dim]"
                 )
                 continue
-            if cmd == "/sessions":
+            elif cmd == "/sessions":
                 _print_sessions(console, session_store, active_id=current_session_id or "")
                 continue
-            if cmd == "/resume":
+            elif cmd == "/resume":
                 loaded = session_store.load(arg or "latest")
                 if not loaded:
                     console.print(
@@ -680,7 +961,7 @@ def _repl(
                 )
                 _print_resume_recap(console, loaded)
                 continue
-            if cmd == "/delete":
+            elif cmd == "/delete":
                 if not arg:
                     console.print("Usage: /delete <session name or #>")
                     continue
@@ -693,32 +974,29 @@ def _repl(
                         current_session_name = ""
                     console.print(f"[dim]Deleted session: {removed.name}[/dim]")
                 continue
-            if cmd == "/remember":
+            elif cmd == "/remember":
                 if not arg:
                     console.print("Usage: /remember <fact to remember across sessions>")
                     continue
                 ok, msg = memory_store.add(arg)
-                if ok:
-                    console.print(f"[green]Remembered:[/green] {msg}")
-                else:
-                    console.print(f"[yellow]{msg}[/yellow]")
+                console.print(f"[green]Remembered:[/green] {msg}" if ok else f"[yellow]{msg}[/yellow]")
                 continue
-            if cmd == "/memory":
+            elif cmd == "/memory":
                 _print_memory(console, memory_store)
                 continue
-            if cmd == "/forget":
+            elif cmd == "/forget":
                 if not arg:
                     console.print("Usage: /forget <# or keyword>  (or /forget --all)")
                     continue
                 ok, msg = memory_store.remove(arg)
                 console.print(f"[dim]{msg}[/dim]" if ok else f"[yellow]{msg}[/yellow]")
                 continue
-            if cmd == "/actions":
+            elif cmd == "/actions":
                 agent.allow_actions = not agent.allow_actions
                 state = "enabled (prompt + allowlist)" if agent.allow_actions else "disabled (read-only)"
-                console.print(f"[cyan]Local actions (download_file & run_command):[/cyan] {state}")
+                console.print(f"[cyan]Local actions (write/edit, download, run_command):[/cyan] {state}")
                 continue
-            if cmd == "/allow":
+            elif cmd == "/allow":
                 if not arg:
                     _print_allowlist(console)
                     continue
@@ -736,7 +1014,7 @@ def _repl(
                     _save_allowlist(prefixes, blocked)
                     console.print(f"[green]Added '{arg}' to pre-approved commands.[/green]")
                 continue
-            if cmd == "/note":
+            elif cmd == "/note":
                 note_parts = arg.split(maxsplit=1)
                 if len(note_parts) < 2:
                     console.print(
@@ -754,26 +1032,27 @@ def _repl(
                     _save_model_notes(notes)
                     console.print(f"[green]Saved note for {target_model}:[/green] {comment}")
                 continue
-            if cmd == "/clear":
+            elif cmd == "/clear":
                 agent.reset()
                 current_session_id = None
                 current_session_name = ""
+                pending_images.clear()
                 console.print("[dim]Started a fresh conversation (previous saved sessions are untouched).[/dim]")
                 continue
-            if cmd == "/status":
+            elif cmd == "/status":
                 _print_status(console, agent)
                 continue
-            if cmd == "/models":
+            elif cmd == "/models":
                 _print_models(console, agent)
                 continue
-            if cmd == "/sources":
+            elif cmd == "/sources":
                 _print_sources(console, agent.last_sources)
                 continue
-            if cmd == "/think":
+            elif cmd == "/think":
                 agent.think = not agent.think
                 console.print(f"[cyan]Thinking mode:[/cyan] {'on' if agent.think else 'off'}")
                 continue
-            if cmd == "/model":
+            elif cmd == "/model":
                 if not arg:
                     console.print(f"Current model: [bold]{agent.model}[/bold]. Usage: /model <name>")
                     continue
@@ -786,7 +1065,7 @@ def _repl(
                 else:
                     console.print(f"[green]Switched model to:[/green] {arg}")
                 continue
-            if cmd == "/search":
+            elif cmd == "/search":
                 if not arg:
                     console.print("Usage: /search <query>")
                     continue
@@ -800,7 +1079,7 @@ def _repl(
                         if item.get("snippet"):
                             console.print(f"   [dim]{item['snippet']}[/dim]")
                 continue
-            if cmd == "/fetch":
+            elif cmd == "/fetch":
                 if not arg:
                     console.print("Usage: /fetch <url>")
                     continue
@@ -810,7 +1089,7 @@ def _repl(
                 else:
                     console.print(Panel(res["content"][:2000], title=res.get("title", arg)))
                 continue
-            if cmd == "/download":
+            elif cmd == "/download":
                 dl_parts = arg.split(maxsplit=1)
                 if not dl_parts or not dl_parts[0]:
                     console.print("Usage: /download <url> [destination_path]")
@@ -829,11 +1108,21 @@ def _repl(
                         f"[dim]SHA-256: {res['sha256']}[/dim]"
                     )
                 continue
+            else:
+                console.print(f"[yellow]Unknown command: {cmd}. Type /help for options.[/yellow]")
+                continue
 
-            console.print(f"[yellow]Unknown command: {cmd}. Type /help for options.[/yellow]")
-            continue
+        turn_images = [b64 for b64, _ in pending_images] if pending_images else None
+        pending_images.clear()
 
-        rc = _run_turn(console, agent, prompt, show_thinking=show_thinking, auto_yes=auto_yes)
+        rc = _run_turn(
+            console,
+            agent,
+            prompt,
+            images=turn_images,
+            show_thinking=show_thinking,
+            auto_yes=auto_yes,
+        )
         if rc == 0:
             if not current_session_id:
                 current_session_id = session_store.make_new_id(prompt)
@@ -851,7 +1140,7 @@ def _repl(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ollama-web",
-        description="Local agentic web-research CLI for Ollama powered by SearXNG.",
+        description="Local agentic web-research & workspace CLI for Ollama powered by SearXNG.",
     )
     parser.add_argument(
         "prompt",
@@ -876,6 +1165,12 @@ def main(argv: list[str] | None = None) -> int:
         help="List all saved conversation sessions and exit.",
     )
     parser.add_argument(
+        "--image",
+        action="append",
+        default=[],
+        help="Attach one or more local image files for vision models (repeatable).",
+    )
+    parser.add_argument(
         "--think",
         action="store_true",
         help="Enable model thinking/reasoning tokens (slower, deeper reasoning).",
@@ -894,8 +1189,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-steps",
         type=int,
-        default=8,
-        help="Maximum search/fetch tool steps per turn (default: 8).",
+        default=10,
+        help="Maximum tool steps per turn (default: 10).",
     )
     parser.add_argument(
         "--searxng-url",
@@ -915,12 +1210,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--read-only",
         action="store_true",
-        help="Disable download_file and run_command tools (web research only).",
+        help="Disable write/edit, download_file, and run_command tools.",
     )
     parser.add_argument(
         "-y", "--yes",
         action="store_true",
-        help="Auto-approve downloads and commands without prompting (use with care).",
+        help="Auto-approve file writes, downloads, and commands without prompting (use with care).",
     )
     parser.add_argument(
         "--plain",
@@ -936,7 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--status",
         action="store_true",
-        help="Show health status of Ollama, SearXNG, and installed models.",
+        help="Show health status of Ollama, SearXNG, workspace, and installed models.",
     )
 
     args = parser.parse_args(argv)
@@ -971,6 +1266,18 @@ def main(argv: list[str] | None = None) -> int:
         _print_status(console, agent)
         return 0
 
+    cli_images: list[str] | None = None
+    if args.image:
+        encoded: list[str] = []
+        for img_path in args.image:
+            try:
+                b64, _ = encode_image_file(img_path, agent.cwd)
+                encoded.append(b64)
+            except Exception as exc:
+                console.print(f"[red]Failed to load image '{img_path}':[/red] {exc}")
+                return 1
+        cli_images = encoded
+
     if args.prompt:
         if args.resume is not None:
             loaded = session_store.load(args.resume)
@@ -986,6 +1293,7 @@ def main(argv: list[str] | None = None) -> int:
             console,
             agent,
             question,
+            images=cli_images,
             plain=args.plain,
             as_json=args.as_json,
             show_thinking=args.show_thinking,

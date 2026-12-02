@@ -1,82 +1,70 @@
-# Ollama Web Agent (Local SearXNG + Multi-Step Research CLI)
+# Ollama Web & Workspace Agent (Local SearXNG + Codebase + Vision + Memory)
 
-Gives your local **Ollama** models Claude / Antigravity-style agentic internet research:
-- **Multi-step search & page reading:** Uses Ollama's native tool calling (`web_search`, `news_search`, `fetch_webpage`) so the model decides when to search, reads full web pages via `trafilatura`, refines queries if needed, and cites sources.
-- **100% Free & Private Search Backend:** Runs a local **SearXNG** Docker container (`http://127.0.0.1:8888`) aggregating Google, Bing, DuckDuckGo, Brave, Wikipedia, GitHub, Reddit, and StackOverflow (with automatic DuckDuckGo fallback if Docker isn't running).
-- **Both Interactive & Scriptable:** Launch an interactive chat REPL or run one-shot / `--plain` / `--json` commands from PowerShell or other scripts.
+Gives your local **Ollama** models a Claude Code / Antigravity-style terminal experience:
+- **Multi-Step Web Research & PDF Reading:** Native tool calling (`web_search`, `news_search`, `fetch_webpage`) powered by local **SearXNG** (`http://127.0.0.1:8888`, with automatic DuckDuckGo fallback), including `download_links` extraction and online/local **PDF reading**.
+- **Workspace & Codebase Tools:** Native `read_file` (text + PDF), `list_files`, `grep_files`, plus `write_file` and `edit_file` with **colorized unified diff previews** and `[y/N]` approval.
+- **Project Auto-Context:** Automatically loads `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` from your current folder (or git root), with `/cd` to jump between projects.
+- **Vision & Screenshots:** Analyze local images (`/image <path>`, `--image <path>`) or Windows clipboard screenshots (`/paste`) with vision-capable models like `qwen3.5:4b` and `gemma4:12b`.
+- **Live Streaming & Context Management:** Streams rendered Markdown live as tokens generate, tracks context window usage (`Ctx: X / 32.8k`), and includes `/compact` to summarize long sessions.
+- **Safe Downloads & Pre-Approved Commands:** `download_file` and `run_command` with `[y/N/a]` approval, a Gemini-style `approved_commands.json` allowlist, and anti-chaining guards.
+- **Resumable Sessions & Persistent Memory:** Auto-saved sessions (`ollama-web -r`, `/save`, `/sessions`, `/resume`) plus cross-session memory (`/remember`, `/memory`, `save_memory`).
 
 ## Quick Start
 
 ```powershell
-# Interactive web-research chat (default model: qwen3.5:4b)
+# Interactive chat (default model: qwen3.5:4b)
 ollama-web
 # (alias: ask-web)
-
-# One-shot question
-ollama-web "What is the latest stable release of Python and its main new features?"
-
-# Use a larger model or enable deeper reasoning
-ollama-web -m gemma4:12b "Compare RTX 5070 vs RX 9070 XT"
-ollama-web --think "Summarize today's top AI news"
-
-# Scriptable output (plain markdown or JSON)
-ollama-web --plain "Latest Remotion v4 release notes"
-ollama-web --json "Current USD to EUR exchange rate"
 
 # Resume your most recent conversation (or a named one)
 ollama-web -r
 ollama-web -r my-topic
 ollama-web --sessions
 
-# Check Ollama, SearXNG, and tool-capable models
+# One-shot web or vision query
+ollama-web "What is the latest stable release of Python?"
+ollama-web --image screenshot.png "What error is shown here?"
+
+# Use a larger model or enable deeper reasoning
+ollama-web -m gemma4:12b --think "Review this architecture"
+
+# Scriptable output (plain markdown or JSON)
+ollama-web --plain "Latest Remotion release notes"
+ollama-web --json "Current gold spot price"
+
+# Check Ollama, SearXNG, workspace, and installed models
 ollama-web --status
 ```
 
 ## Interactive Commands
 
-Inside `ollama-web`:
-- `/save [name]` — save or rename the current conversation so you can resume it later
-- `/sessions` — list all saved conversations (`sessions/` auto-saves after every turn)
-- `/resume [name or #]` — resume the latest or a specific saved conversation
+### Workspace & Vision
+- `/cd <folder>` — switch working directory and auto-load `CLAUDE.md`/`GEMINI.md`/`AGENTS.md`
+- `/context` — show working directory, loaded project docs, and context token usage
+- `/compact` — summarize conversation history to free up context window
+- `/image <path> [question]` — attach a local image (or immediately ask about it)
+- `/paste [question]` — grab a screenshot from your Windows clipboard
+- `/clear-images` — clear queued image attachments
+
+### Sessions & Memory
+- `/save [name]` — save/rename the current conversation
+- `/sessions` — list saved conversations
+- `/resume [name or #]` — resume latest or specific conversation
 - `/delete <name or #>` — delete a saved conversation
-- `/remember <fact>` — save a persistent fact across all future conversations (`memory.json`)
-- `/memory` — list all saved persistent memory facts
-- `/forget <# or keyword>` — remove a memory item (`--all` to clear)
-- `/model <name>` — switch models on the fly (e.g., `/model gemma4:12b`)
-- `/models` — list installed Ollama models, tool support, and "Best Used For" notes
-- `/note <model> <comment>` — set or update a model's note (saved in `model_notes.json`)
-- `/allow [prefix]` — view or add pre-approved command prefixes (`/allow --remove <prefix>` to remove)
-- `/actions` — toggle `download_file` and `run_command` on/off for the session
+- `/remember <fact>` — save a persistent cross-session fact (`memory.json`)
+- `/memory` / `/forget <# or keyword>` — view or remove persistent memory
 
-## Local Actions & Safety (`download_file` & `run_command`)
-
-- **Pre-approved commands ([approved_commands.json](file:///D:/Sandbox/OllamaWebAgent/approved_commands.json)):** Safe read-only commands (`dir`, `ls`, `Get-ChildItem`, `git status`, `git log`, `ollama list`, `docker ps`, `nvidia-smi`, etc.) auto-run without interrupting you.
-- **Anti-chaining guard:** Any command containing pipes, redirection, subshells, or chaining (`|`, `;`, `&&`, `||`, `>`, `<`, `$(`, backticks, newlines) or high-risk patterns **always** prompts you before running, even if it starts with a pre-approved prefix.
-- **Interactive approval:** For any other command, you can choose **`y`** (run once), **`a`** (always allow this prefix and save it to `approved_commands.json`), or **`N`** (deny). Downloads (`download_file`) always prompt `[y/N]` and warn before overwriting existing files.
-- **Read-only mode:** Pass `--read-only` or type `/actions` inside chat to disable downloads and shell commands completely.
-- `/think` — toggle reasoning mode on/off
-- `/search <query>` — direct SearXNG search without calling the LLM
-- `/fetch <url>` — extract clean text from any webpage
-- `/sources` — list all URLs consulted in the last answer
-- `/status` — check Ollama & SearXNG health
-- `/clear` — reset conversation history
-- `/exit` — quit
+### Models, Search & Safety
+- `/model <name>` / `/models` / `/note <model> <comment>` — switch models and edit "Best Used For" notes
+- `/allow [prefix]` / `/allow --remove <prefix>` — manage pre-approved commands ([approved_commands.json](file:///D:/Sandbox/OllamaWebAgent/approved_commands.json))
+- `/actions` — toggle file writes, downloads, and shell commands on/off
+- `/think` — toggle model reasoning mode on/off
+- `/search <query>` / `/fetch <url>` / `/download <url> [dest]` / `/sources` — direct web tools
+- `/status` / `/clear` / `/exit`
 
 ## Managing SearXNG
 
 ```powershell
-# Start SearXNG (auto-starts Docker Desktop if needed)
 D:\Sandbox\OllamaWebAgent\start-searxng.ps1
-
-# Stop SearXNG
 D:\Sandbox\OllamaWebAgent\stop-searxng.ps1
 ```
-
-SearXNG is bound strictly to `127.0.0.1:8888` (`restart: unless-stopped`), so it stays ready whenever Docker Desktop is running.
-
-## Environment Variables
-
-- `OLLAMA_WEB_MODEL` — default model (default: `qwen3.5:4b`)
-- `SEARXNG_URL` — SearXNG URL (default: `http://127.0.0.1:8888`)
-- `OLLAMA_HOST` — Ollama server URL (default: `http://127.0.0.1:11434`)
-- `OLLAMA_WEB_CTX` — context window size (default: `32768`)
