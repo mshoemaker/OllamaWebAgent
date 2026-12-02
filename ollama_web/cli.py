@@ -23,7 +23,9 @@ from .memory import MemoryStore, SessionStore
 from .search import (
     DEFAULT_ALWAYS_PROMPT_SUBSTRINGS,
     WebToolbox,
+    get_gpu_status,
     is_command_preapproved,
+    is_gpu_heavy_command,
     is_high_risk_command,
     resolve_download_path,
     suggest_command_prefix,
@@ -53,6 +55,9 @@ SESSIONS_DIR = Path(
 )
 MEMORY_FILE = Path(
     os.environ.get("OLLAMA_WEB_MEMORY_FILE", str(PROJECT_ROOT / "memory.json"))
+)
+LOGS_DIR = Path(
+    os.environ.get("OLLAMA_WEB_LOGS_DIR", str(PROJECT_ROOT / "logs"))
 )
 
 
@@ -161,7 +166,8 @@ def _format_tool_label(name: str, args: dict[str, Any]) -> str:
         dest = args.get("destination") or "(current folder)"
         return f"Download: {args.get('url', '')} -> {dest}"
     if name == "run_command":
-        return f"Run: {args.get('command', '')}"
+        bg = " [BG]" if args.get("background") else ""
+        return f"Run{bg}: {args.get('command', '')}"
     if name == "ask_claude":
         mode = args.get("mode", "advisory")
         return f"Consult Claude Code ({mode})"
@@ -288,6 +294,72 @@ def _print_resume_recap(console: Console, data: dict[str, Any]) -> None:
     )
 
 
+def _is_pid_running(pid: int) -> bool:
+    import subprocess as _sp
+
+    try:
+        out = _sp.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        ).stdout
+        return str(pid) in out and "No tasks are running" not in out
+    except Exception:
+        return False
+
+
+def _print_jobs(console: Console) -> None:
+    if not LOGS_DIR.exists():
+        console.print("[dim]No background jobs recorded yet.[/dim]")
+        return
+    metas = sorted(LOGS_DIR.glob("job_*.json"), reverse=True)[:15]
+    if not metas:
+        console.print("[dim]No background jobs recorded yet.[/dim]")
+        return
+    table = Table(title="Recent Background Jobs", show_header=True)
+    table.add_column("PID", justify="right", no_wrap=True)
+    table.add_column("State", no_wrap=True)
+    table.add_column("Started", style="dim", no_wrap=True)
+    table.add_column("Command")
+    table.add_column("Log File", style="blue")
+    for mf in metas:
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        pid = int(data.get("pid") or 0)
+        alive = _is_pid_running(pid) if pid else False
+        table.add_row(
+            str(pid),
+            "[green]RUNNING[/green]" if alive else "[dim]DONE[/dim]",
+            str(data.get("started_at", "")).replace("T", " ")[:16],
+            str(data.get("command", ""))[:55],
+            str(data.get("log_file", "")),
+        )
+    console.print(table)
+
+
+def _print_gpu(console: Console, agent: OllamaWebAgent) -> None:
+    gpu_line = get_gpu_status()
+    loaded = agent.loaded_models()
+    loaded_str = (
+        ", ".join(
+            f"{m.get('name', '?')} ({(m.get('size_vram') or 0) / (1024**3):.1f} GB VRAM)"
+            for m in loaded
+        )
+        if loaded
+        else "(none loaded in VRAM)"
+    )
+    table = Table(title="GPU & Ollama VRAM Status", show_header=True)
+    table.add_column("Metric", style="cyan", no_wrap=True)
+    table.add_column("Value")
+    table.add_row("GPU (nvidia-smi)", gpu_line)
+    table.add_row("Ollama Loaded", loaded_str)
+    console.print(table)
+    console.print("[dim]Use /unload to free Ollama VRAM immediately before running GPU jobs.[/dim]")
+
+
 def _print_allowlist(console: Console) -> None:
     prefixes, _ = _load_allowlist()
     if not prefixes:
@@ -411,14 +483,17 @@ def _make_approval_handler(
     def on_approval_needed(name: str, args: dict[str, Any]) -> bool:
         if name == "run_command":
             command = str(args.get("command", "")).strip()
-            prefixes, blocked = _load_allowlist()
-            matched = is_command_preapproved(command, prefixes, blocked)
-            if matched:
-                if not non_interactive:
-                    console.print(
-                        f"  [dim]>[/dim] [green]Auto-approved[/green] [dim](allowlist '{matched}'): {command}[/dim]"
-                    )
-                return True
+            is_bg = bool(args.get("background", False))
+            is_gpu = bool(args.get("free_gpu", False)) or is_gpu_heavy_command(command)
+            if not is_bg and not is_gpu:
+                prefixes, blocked = _load_allowlist()
+                matched = is_command_preapproved(command, prefixes, blocked)
+                if matched:
+                    if not non_interactive:
+                        console.print(
+                            f"  [dim]>[/dim] [green]Auto-approved[/green] [dim](allowlist '{matched}'): {command}[/dim]"
+                        )
+                    return True
 
         if auto_yes:
             return True
@@ -499,7 +574,19 @@ def _make_approval_handler(
                 command = str(args.get("command", ""))
                 cwd_show = str(args.get("cwd", "") or agent.cwd)
                 timeout = int(args.get("timeout", 60) or 60)
+                is_bg = bool(args.get("background", False))
+                is_gpu = bool(args.get("free_gpu", False)) or is_gpu_heavy_command(command)
                 high_risk = is_high_risk_command(command)
+                mode_line = (
+                    "\n[bold cyan]Mode:[/bold cyan]    BACKGROUND (detached process with log file in logs/)"
+                    if is_bg
+                    else f"\n[bold]Timeout:[/bold] {timeout}s"
+                )
+                gpu_line = (
+                    "\n[bold green]GPU:[/bold green]     Will unload Ollama from VRAM first so job gets full 6 GB GPU"
+                    if is_gpu
+                    else ""
+                )
                 risk_banner = (
                     "\n[bold red]HIGH RISK: This command matches a destructive or remote-execution pattern![/bold red]"
                     if high_risk
@@ -509,14 +596,14 @@ def _make_approval_handler(
                 console.print(
                     Panel(
                         f"[bold]Command:[/bold] {command}\n"
-                        f"[bold]Folder:[/bold]  {cwd_show}   [dim](timeout: {timeout}s)[/dim]{risk_banner}",
+                        f"[bold]Folder:[/bold]  {cwd_show}{mode_line}{gpu_line}{risk_banner}",
                         title="[bold red]Approval Required: Run Command[/bold red]"
                         if high_risk
                         else "[bold yellow]Approval Required: Run Command[/bold yellow]",
                         border_style="red" if high_risk else "yellow",
                     )
                 )
-                if high_risk or not suggested:
+                if high_risk or is_bg or is_gpu or not suggested:
                     ans = console.input("[bold yellow]Run this command? [y/N]: [/bold yellow]").strip().lower()
                     return ans in ("y", "yes")
 
@@ -862,6 +949,9 @@ def _repl(
                     "  /note <model> <comment>  Set/update the 'Best Used For' note for a model\n"
                     "  /allow [prefix]          View/add pre-approved commands (/allow --remove <prefix>)\n"
                     "  /actions                 Toggle file writes, downloads & command execution on/off\n"
+                    "  /gpu                     Show GPU VRAM usage & loaded Ollama models\n"
+                    "  /unload                  Evict Ollama models from GPU VRAM immediately\n"
+                    "  /jobs                    List recent background jobs & their log files\n"
                     "  /think                   Toggle model thinking mode on/off\n"
                     "  /search <query>          Run a direct SearXNG search (no LLM)\n"
                     "  /fetch <url>             Fetch & preview cleaned text from a URL or online PDF\n"
@@ -1083,6 +1173,21 @@ def _repl(
                 current_session_name = ""
                 pending_images.clear()
                 console.print("[dim]Started a fresh conversation (previous saved sessions are untouched).[/dim]")
+                continue
+            elif cmd == "/gpu":
+                _print_gpu(console, agent)
+                continue
+            elif cmd == "/unload":
+                unloaded = agent.unload_vram()
+                gpu_now = get_gpu_status()
+                if unloaded:
+                    console.print(f"[green]Unloaded from VRAM:[/green] {', '.join(unloaded)}")
+                else:
+                    console.print("[dim]No Ollama models needed unloading.[/dim]")
+                console.print(f"[dim]GPU now: {gpu_now}[/dim]")
+                continue
+            elif cmd == "/jobs":
+                _print_jobs(console)
                 continue
             elif cmd == "/status":
                 _print_status(console, agent)

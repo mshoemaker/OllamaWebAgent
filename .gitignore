@@ -11,3 +11,4 @@ searxng/limiter.toml
 downloads/
 sessions/
 memory.json
+logs/

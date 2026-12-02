@@ -14,7 +14,7 @@ import httpx
 
 from .consultants import consult_antigravity, consult_claude
 from .memory import MemoryStore
-from .search import WebToolbox
+from .search import WebToolbox, is_gpu_heavy_command
 from .workspace import (
     edit_file_tool,
     grep_files_tool,
@@ -306,10 +306,11 @@ ACTION_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "run_command",
             "description": (
-                "Run a PowerShell command on the user's Windows system and return its exit code, "
-                "stdout, and stderr. ONLY call this when the user explicitly asks to run a command, "
-                "check system state, or execute a local task. The CLI enforces a pre-approved allowlist "
-                "and prompts the user before running any other command."
+                "Run a PowerShell command on the user's Windows system. For short commands (<5 min), "
+                "runs in foreground and returns exit code/stdout/stderr. For long-running or GPU-heavy jobs "
+                "(like Qwen3-TTS, run_factory.py, Remotion renders, or PyTorch scripts), set `background: true` "
+                "and `free_gpu: true` so Ollama immediately evicts itself from the 6 GB GPU VRAM and launches "
+                "the job detached with a log file."
             ),
             "parameters": {
                 "type": "object",
@@ -324,7 +325,15 @@ ACTION_TOOLS: list[dict[str, Any]] = [
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "Optional timeout in seconds (default 60, max 300).",
+                        "description": "Optional foreground timeout in seconds (default 60, max 300).",
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "Set true for long jobs (>2 min) like Qwen3-TTS or video renders so it runs detached with a log file.",
+                    },
+                    "free_gpu": {
+                        "type": "boolean",
+                        "description": "Set true to unload Ollama from GPU VRAM before running a CUDA/PyTorch/TTS job.",
                     },
                 },
                 "required": ["command"],
@@ -581,6 +590,40 @@ class OllamaWebAgent:
         except Exception as exc:
             return False, f"Ollama unreachable at {self.ollama_url}: {exc}"
 
+    def loaded_models(self) -> list[dict[str, Any]]:
+        """Return currently VRAM/RAM-loaded Ollama models from /api/ps."""
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.get(f"{self.ollama_url}/api/ps")
+                if resp.status_code == 200:
+                    return resp.json().get("models", []) or []
+        except Exception:
+            pass
+        return []
+
+    def unload_vram(self) -> list[str]:
+        """Evict all currently loaded Ollama models from GPU VRAM immediately."""
+        unloaded: list[str] = []
+        running = self.loaded_models()
+        targets = [str(m.get("name") or m.get("model") or "") for m in running]
+        if not targets:
+            targets = [self.model]
+
+        with httpx.Client(timeout=15.0) as client:
+            for name in targets:
+                if not name:
+                    continue
+                try:
+                    resp = client.post(
+                        f"{self.ollama_url}/api/generate",
+                        json={"model": name, "prompt": "", "keep_alive": 0, "stream": False},
+                    )
+                    if resp.status_code == 200:
+                        unloaded.append(name)
+                except Exception:
+                    pass
+        return unloaded
+
     def list_models(self) -> list[dict[str, Any]]:
         """List installed Ollama models with capability flags."""
         with httpx.Client(timeout=10.0) as client:
@@ -634,6 +677,7 @@ class OllamaWebAgent:
         include_tools: bool = True,
         on_token: Callable[[str], None] | None = None,
         think_override: bool | None = None,
+        keep_alive: int | str | None = None,
     ) -> tuple[dict[str, Any], int, int]:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -645,6 +689,8 @@ class OllamaWebAgent:
                 "temperature": self.temperature,
             },
         }
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
         if include_tools:
             payload["tools"] = (
                 READ_ONLY_TOOLS + ACTION_TOOLS
@@ -792,10 +838,26 @@ class OllamaWebAgent:
                 command = str(args.get("command", ""))
                 cwd_arg = str(args.get("cwd", "")) or str(self.cwd)
                 timeout = int(args.get("timeout", 60) or 60)
-                res = self.toolbox.run_command(command=command, cwd=cwd_arg, timeout=timeout)
+                background = bool(args.get("background", False))
+                free_gpu = bool(args.get("free_gpu", False)) or is_gpu_heavy_command(command)
+                evicted: list[str] = []
+                if free_gpu:
+                    evicted = self.unload_vram()
+                res = self.toolbox.run_command(
+                    command=command,
+                    cwd=cwd_arg,
+                    timeout=timeout,
+                    background=background,
+                )
+                if evicted:
+                    res["gpu_unloaded"] = evicted
                 if res.get("error"):
                     return res, f"error: {res['error']}"
-                return res, f"exit code {res.get('exit_code', '?')}"
+                if background:
+                    gpu_note = " (VRAM freed)" if evicted else ""
+                    return res, f"started in background PID {res.get('pid')}{gpu_note} -> {res.get('log_file')}"
+                gpu_note = " (VRAM freed first)" if evicted else ""
+                return res, f"exit code {res.get('exit_code', '?')}{gpu_note}"
 
             if name == "ask_claude":
                 res = consult_claude(
@@ -962,6 +1024,7 @@ class OllamaWebAgent:
         final_answer = ""
         last_p_tok = 0
         last_e_tok = 0
+        keep_gpu_free_after_turn = False
 
         for step in range(1, self.max_steps + 2):
             allow_tools = step <= self.max_steps
@@ -971,6 +1034,7 @@ class OllamaWebAgent:
             msg, p_tok, e_tok = self._call_ollama(
                 include_tools=allow_tools,
                 on_token=on_token,
+                keep_alive=0 if keep_gpu_free_after_turn else None,
             )
             if p_tok:
                 last_p_tok = p_tok
@@ -1019,6 +1083,12 @@ class OllamaWebAgent:
                     sources_by_url=sources_by_url,
                     on_approval_needed=on_approval_needed,
                 )
+                if (
+                    name == "run_command"
+                    and tool_output.get("status") == "started_in_background"
+                    and tool_output.get("gpu_unloaded")
+                ):
+                    keep_gpu_free_after_turn = True
                 ev = ToolEvent(
                     step=step,
                     name=name,
@@ -1054,6 +1124,10 @@ class OllamaWebAgent:
             key=lambda s: (0 if s["action"] in ("fetched", "pdf") else 1),
         )
         self.last_sources = ordered_sources
+
+        # Ensure VRAM stays completely free if a background GPU job was just started
+        if keep_gpu_free_after_turn:
+            self.unload_vram()
 
         return TurnResult(
             answer=final_answer,

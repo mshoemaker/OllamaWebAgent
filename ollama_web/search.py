@@ -11,6 +11,7 @@ import socket
 import subprocess
 import warnings
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
@@ -49,6 +50,39 @@ def is_high_risk_command(command: str) -> bool:
     """Return True if a shell command matches potentially destructive or remote-exec patterns."""
     low = (command or "").lower()
     return any(re.search(pat, low) for pat in HIGH_RISK_PATTERNS)
+
+
+GPU_HEAVY_PATTERNS = [
+    r"qwen.*tts|generate_qwen_voiceover|generate_audio|run_factory",
+    r"\b(whisper|comfyui|stable.?diffusion|diffusers|vllm)\b",
+    r"\b(nvenc|cuda|torch)\b",
+]
+
+
+def is_gpu_heavy_command(command: str) -> bool:
+    """Return True if a command looks like a heavy GPU/CUDA job (e.g. Qwen3-TTS)."""
+    low = (command or "").lower()
+    return any(re.search(pat, low) for pat in GPU_HEAVY_PATTERNS)
+
+
+def get_gpu_status() -> str:
+    """Return a concise nvidia-smi summary or fallback message."""
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return "nvidia-smi unavailable"
 
 
 DEFAULT_ALWAYS_PROMPT_SUBSTRINGS = ["|", ";", "&&", "||", ">", "<", "$(", "`", "\n", "\r"]
@@ -594,8 +628,10 @@ class WebToolbox:
         cwd: str = "",
         timeout: int = 60,
         max_output_chars: int = 12000,
+        background: bool = False,
+        logs_dir: Path | None = None,
     ) -> dict[str, Any]:
-        """Run a local PowerShell command and return exit code, stdout, and stderr."""
+        """Run a local PowerShell command (foreground or detached background with log file)."""
         command = (command or "").strip()
         if not command:
             return {"error": "Command cannot be empty."}
@@ -603,6 +639,59 @@ class WebToolbox:
         work_dir = Path(cwd).expanduser().resolve() if (cwd or "").strip() else Path.cwd()
         if not work_dir.exists() or not work_dir.is_dir():
             return {"error": f"Working directory does not exist: {work_dir}"}
+
+        if background:
+            log_root = logs_dir or (Path(__file__).resolve().parent.parent / "logs")
+            log_root.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            log_file = log_root / f"job_{stamp}.log"
+            meta_file = log_root / f"job_{stamp}.json"
+            try:
+                fh = log_file.open("w", encoding="utf-8", errors="replace")
+                flags = 0
+                if os.name == "nt":
+                    flags = (
+                        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    )
+                proc = subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-Command", command],
+                    cwd=str(work_dir),
+                    stdin=subprocess.DEVNULL,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    creationflags=flags,
+                )
+                fh.close()
+                meta_file.write_text(
+                    json.dumps(
+                        {
+                            "pid": proc.pid,
+                            "command": command,
+                            "cwd": str(work_dir),
+                            "log_file": str(log_file),
+                            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                return {
+                    "status": "started_in_background",
+                    "pid": proc.pid,
+                    "command": command,
+                    "cwd": str(work_dir),
+                    "log_file": str(log_file),
+                }
+            except Exception as exc:
+                return {
+                    "status": "error",
+                    "command": command,
+                    "cwd": str(work_dir),
+                    "error": f"Failed to start background command: {exc}",
+                }
 
         timeout = max(5, min(int(timeout or 60), 300))
         try:
