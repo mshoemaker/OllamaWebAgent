@@ -208,6 +208,20 @@ def _parse_skill_file(path: Path) -> tuple[str, str]:
     return desc, body
 
 
+def skill_frontmatter(path: Path) -> dict[str, str]:
+    """All `key: value` pairs from a skill's front-matter (e.g. description, when_to_use, args)."""
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    meta: dict[str, str] = {}
+    if raw.startswith("---"):
+        parts = raw.split("---", 2)
+        if len(parts) == 3:
+            for line in parts[1].splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    meta[k.strip().lower()] = v.strip().strip('"').strip("'")
+    return meta
+
+
 def list_skills(skills_dir: Path) -> list[dict[str, str]]:
     if not skills_dir.exists():
         return []
@@ -215,7 +229,9 @@ def list_skills(skills_dir: Path) -> list[dict[str, str]]:
     for path in sorted(skills_dir.glob("*.md"), key=lambda p: p.stem.lower()):
         try:
             desc, _ = _parse_skill_file(path)
-            items.append({"name": path.stem, "description": desc, "path": str(path)})
+            meta = skill_frontmatter(path)
+            items.append({"name": path.stem, "description": desc, "path": str(path),
+                          "when_to_use": meta.get("when_to_use", ""), "args": meta.get("args", "")})
         except Exception:
             continue
     return items

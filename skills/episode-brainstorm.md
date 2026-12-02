@@ -1,5 +1,7 @@
 ---
 description: Brainstorm fresh YouTube episode concepts with hooks, titles, and 3-act outlines
+when_to_use: when the user wants new episode, video or special ideas
+args: channel/series and any themes to explore
 ---
 Brainstorm creative, high-retention YouTube episode ideas for the topic or channel context I provide.
 For each idea include:

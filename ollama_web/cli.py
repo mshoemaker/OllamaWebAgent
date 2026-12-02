@@ -83,6 +83,8 @@ HISTORY_FILE = Path(
 
 ALL_SLASH_COMMANDS = [
     "/help",
+    "/mode",
+    "/todo",
     "/go",
     "/cd",
     "/git-all",
@@ -739,6 +741,7 @@ def _make_approval_handler(
                     str(args.get("target", "")),
                     str(args.get("replacement", "")),
                     agent.cwd,
+                    replace_all=bool(args.get("replace_all", False)),
                 )
                 if err:
                     # Let the tool return the structured error cleanly without prompting
@@ -755,6 +758,28 @@ def _make_approval_handler(
                     )
                 )
                 ans = console.input("[bold yellow]Apply this edit? [y/N]: [/bold yellow]").strip().lower()
+                return ans in ("y", "yes")
+
+            if name == "multi_edit":
+                edits = args.get("edits") or []
+                fpath, count, diff_str, err = preview_edit_file(
+                    str(args.get("path", "")), "", "", agent.cwd, edits=list(edits) if isinstance(edits, list) else []
+                )
+                if err:
+                    return True  # the tool reports the error to the model without prompting
+                header = Text()
+                header.append("File: ", style="bold")
+                header.append(f"{fpath} ({len(edits)} edit(s), {count} replacement(s))\n\n")
+                header.append_text(_format_diff_text(diff_str))
+                console.print(Panel(header, title="[bold yellow]Approval Required: Multi-Edit[/bold yellow]",
+                                    border_style="yellow"))
+                ans = console.input("[bold yellow]Apply all edits? [y/N]: [/bold yellow]").strip().lower()
+                return ans in ("y", "yes")
+
+            if name == "stop_job":
+                console.print(Panel(f"[bold]Stop PID:[/bold] {args.get('pid')} (and its child processes)",
+                                    title="[bold yellow]Approval Required: Stop Job[/bold yellow]", border_style="yellow"))
+                ans = console.input("[bold yellow]Stop this job? [y/N]: [/bold yellow]").strip().lower()
                 return ans in ("y", "yes")
 
             if name == "download_file":
@@ -1120,6 +1145,8 @@ def _repl(
 
     while True:
         try:
+            for note in agent.jobs.poll_finished("cli"):
+                console.print(f"[bold cyan]Job finished:[/bold cyan] [dim]{note}[/dim]")
             if pending_images:
                 labels = ", ".join(lbl for _, lbl in pending_images)
                 console.print(f"[magenta]Attached ({len(pending_images)}): {labels}[/magenta] [dim](/clear-images to drop)[/dim]")
@@ -1182,6 +1209,8 @@ def _repl(
                     "  /gpu                     Show GPU VRAM usage & loaded Ollama models\n"
                     "  /cpu                     Toggle CPU-only mode (0 MiB VRAM so GPU jobs like Qwen3-TTS run full speed)\n"
                     "  /unload                  Evict Ollama models from GPU VRAM immediately\n"
+                    "  /mode [plan|ask|accept-edits|auto]  Show or switch permission mode\n"
+                    "  /todo                    Show the agent's current task list\n"
                     "  /jobs                    List recent background jobs & their log files\n"
                     "  /tail [job#|PID] [lines] Show latest output lines of a background job log\n"
                     "  /kill <PID>              Stop a running background job process tree\n"
@@ -1431,6 +1460,21 @@ def _repl(
                 else:
                     console.print("[dim]No Ollama models needed unloading.[/dim]")
                 console.print(f"[dim]GPU now: {gpu_now}[/dim]")
+                continue
+            elif cmd == "/mode":
+                if arg and arg.strip() in ("plan", "ask", "accept-edits", "auto"):
+                    agent.policy.mode = arg.strip()
+                    agent.messages[0] = {"role": "system", "content": agent._system_prompt()}
+                    console.print(f"[green]Permission mode: {agent.policy.mode}[/green]")
+                else:
+                    console.print(
+                        f"Mode: [bold]{agent.policy.mode}[/bold]  (plan = read-only planning, ask = approve every action, "
+                        "accept-edits = auto-approve file edits in the working folder, auto = approve all except "
+                        "high-stakes: deletes, git push, scheduled tasks, uploads, cloud consults)"
+                    )
+                continue
+            elif cmd == "/todo":
+                console.print(agent.todos.render() or "[dim]No task list yet.[/dim]")
                 continue
             elif cmd == "/jobs":
                 _print_jobs(console)
@@ -1789,8 +1833,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-steps",
         type=int,
-        default=10,
-        help="Maximum tool steps per turn (default: 10).",
+        default=40,
+        help="Maximum tool steps per turn (default: 40; a loop guard stops repeated/failing calls).",
     )
     parser.add_argument(
         "--searxng-url",
@@ -1811,6 +1855,13 @@ def main(argv: list[str] | None = None) -> int:
         "--cpu",
         action="store_true",
         help="Run Ollama on CPU only (num_gpu=0, uses 0 MiB VRAM so GPU jobs run undisturbed).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["plan", "ask", "accept-edits", "auto"],
+        default=os.environ.get("OLLAMA_WEB_MODE", "ask"),
+        help="Permission mode: plan (read-only, propose a plan), ask (approve every action), accept-edits "
+        "(file edits inside the working folder auto-approved), auto (everything except high-stakes actions).",
     )
     parser.add_argument(
         "--read-only",
@@ -1875,7 +1926,9 @@ def main(argv: list[str] | None = None) -> int:
         allow_actions=not args.read_only,
         memory_store=memory_store,
         cpu_only=args.cpu,
+        permission_mode=args.mode,
     )
+    agent.on_notice = lambda text: console.print(f"[dim cyan]{text}[/dim cyan]")
 
     if args.status:
         _print_status(console, agent)

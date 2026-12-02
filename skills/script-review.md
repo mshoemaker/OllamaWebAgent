@@ -1,5 +1,7 @@
 ---
 description: Critique a YouTube episode script for hook strength, pacing, clarity, and visual beats
+when_to_use: when a script or story needs critique - also check that every prop and action the dialogue mentions is actually shown on screen
+args: script file path
 ---
 Review the script or file I provide as an experienced YouTube producer and story editor.
 Focus on:

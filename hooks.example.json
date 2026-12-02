@@ -1,0 +1,8 @@
+{
+  "_comment": "Copy to <your repo>/.ollama-web/hooks.json (per project) or to the agent folder as hooks.json (global). After every write_file/edit_file/multi_edit, commands whose glob matches the edited file run in the repo root; {file} is the edited path. Failures are sent back to the model to fix. Without any hooks.json, Python files get a py_compile check and JSON files a syntax check.",
+  "post_edit": [
+    { "glob": "*.py", "command": "python -m py_compile \"{file}\"", "timeout": 60 },
+    { "glob": "*.ts*", "command": "npx tsc --noEmit -p .", "timeout": 240 },
+    { "glob": "*.json", "command": "Write-Output 'json checked in-process'", "timeout": 10 }
+  ]
+}

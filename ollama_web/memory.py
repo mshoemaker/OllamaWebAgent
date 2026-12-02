@@ -240,7 +240,13 @@ class MemoryStore:
             data = json.loads(self.memory_file.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 return [
-                    {"fact": str(item.get("fact", "")), "saved_at": str(item.get("saved_at", ""))}
+                    {
+                        "fact": str(item.get("fact", "")),
+                        "saved_at": str(item.get("saved_at", "")),
+                        "type": str(item.get("type", "")),
+                        "why": str(item.get("why", "")),
+                        "how_to_apply": str(item.get("how_to_apply", "")),
+                    }
                     for item in data
                     if isinstance(item, dict) and str(item.get("fact", "")).strip()
                 ]
@@ -255,14 +261,35 @@ class MemoryStore:
             encoding="utf-8",
         )
 
-    def add(self, fact: str) -> tuple[bool, str]:
+    MEMORY_TYPES = ("user", "feedback", "project", "reference")
+
+    def add(self, fact: str, mtype: str = "", why: str = "", how: str = "") -> tuple[bool, str]:
+        """Save a fact; optional type (user/feedback/project/reference), why it matters, how to apply it.
+
+        Re-saving the same fact updates its why/how instead of duplicating it.
+        """
         clean = re.sub(r"\s+", " ", (fact or "").strip())
         if not clean:
             return False, "Memory fact cannot be empty."
+        mtype = (mtype or "").strip().lower()
+        if mtype and mtype not in self.MEMORY_TYPES:
+            mtype = ""
+        entry = {
+            "fact": clean,
+            "saved_at": _now_iso(),
+            "type": mtype,
+            "why": re.sub(r"\s+", " ", (why or "").strip()),
+            "how_to_apply": re.sub(r"\s+", " ", (how or "").strip()),
+        }
         items = self.list_items()
-        if any(i["fact"].lower() == clean.lower() for i in items):
-            return False, "Already saved in memory."
-        items.append({"fact": clean, "saved_at": _now_iso()})
+        for i, item in enumerate(items):
+            if item["fact"].lower() == clean.lower():
+                if not (entry["why"] or entry["how_to_apply"] or entry["type"]):
+                    return False, "Already saved in memory."
+                items[i] = {**item, **{k: v for k, v in entry.items() if v}}
+                self._write(items)
+                return True, f"Updated: {clean}"
+        items.append(entry)
         self._write(items)
         return True, clean
 
@@ -293,8 +320,23 @@ class MemoryStore:
         items = self.list_items()
         if not items:
             return ""
-        bullets = "\n".join(f"- {item['fact']}" for item in items)
+        titles = {"user": "About the user", "feedback": "How the user wants you to work",
+                  "project": "Ongoing projects & decisions", "reference": "References", "": "Other notes"}
+        sections: list[str] = []
+        for key in ("feedback", "user", "project", "reference", ""):
+            group = [i for i in items if (i.get("type") or "") == key]
+            if not group:
+                continue
+            lines = []
+            for i in group:
+                line = f"- {i['fact']}"
+                if i.get("why"):
+                    line += f"\n  Why: {i['why']}"
+                if i.get("how_to_apply"):
+                    line += f"\n  How to apply: {i['how_to_apply']}"
+                lines.append(line)
+            sections.append(f"{titles[key]}:\n" + "\n".join(lines))
         return (
-            "\nPersistent user memory (remembered across sessions):\n"
-            f"{bullets}\n"
+            "\nPersistent memory (remembered across sessions; verify file/flag names still exist before relying on them):\n"
+            + "\n".join(sections) + "\n"
         )

@@ -310,26 +310,60 @@ def write_file_tool(path: str, content: str, cwd: Path) -> dict[str, Any]:
         return {"path": str(target), "error": f"Failed to write file: {exc}"}
 
 
+def _apply_edits(old: str, edits: list[dict[str, Any]]) -> tuple[str, int, str]:
+    """Apply edits in order. Each target must occur exactly once unless replace_all is set.
+
+    Returns (new_text, total_replacements, error). On any error nothing should be written.
+    """
+    new = old
+    total = 0
+    for i, e in enumerate(edits, 1):
+        target = str(e.get("target", ""))
+        replacement = str(e.get("replacement", ""))
+        replace_all = bool(e.get("replace_all", False))
+        label = f"Edit {i}: " if len(edits) > 1 else ""
+        if not target:
+            return old, 0, f"{label}target text cannot be empty."
+        if target == replacement:
+            return old, 0, f"{label}target and replacement are identical."
+        count = new.count(target)
+        if count == 0:
+            return old, 0, (
+                f"{label}target text not found. Copy it exactly from read_file output "
+                "(without the line-number prefix), including whitespace."
+            )
+        if count > 1 and not replace_all:
+            return old, 0, (
+                f"{label}target text appears {count} times. Include more surrounding lines so it is unique, "
+                "or set replace_all: true to change every occurrence."
+            )
+        new = new.replace(target, replacement) if replace_all else new.replace(target, replacement, 1)
+        total += count if replace_all else 1
+    return new, total, ""
+
+
 def preview_edit_file(
     path: str,
     target_text: str,
     replacement: str,
     cwd: Path,
+    replace_all: bool = False,
+    edits: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, int, str, str]:
-    """Return (resolved_path, occurrences, diff_text, error_msg)."""
+    """Return (resolved_path, replacements, diff_text, error_msg). Pass `edits` for a multi-edit."""
     fpath = resolve_path(path, cwd)
     if not fpath.exists() or not fpath.is_file():
         return fpath, 0, "", f"File not found: {fpath}"
-    if not target_text:
-        return fpath, 0, "", "Target text cannot be empty."
     try:
         old = fpath.read_text(encoding="utf-8", errors="replace")
     except Exception as exc:
         return fpath, 0, "", f"Failed to read file: {exc}"
-    count = old.count(target_text)
-    if count == 0:
-        return fpath, 0, "", "Target text not found in file."
-    new = old.replace(target_text, replacement)
+    plan = edits if edits is not None else [{"target": target_text, "replacement": replacement, "replace_all": replace_all}]
+    if not plan:
+        return fpath, 0, "", "No edits given."
+    new, count, err = _apply_edits(old, plan)
+    if err:
+        return fpath, 0, "", err
     return fpath, count, make_unified_diff(old, new, fpath.name), ""
 
 
@@ -338,18 +372,25 @@ def edit_file_tool(
     target_text: str,
     replacement: str,
     cwd: Path,
+    replace_all: bool = False,
+    edits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    fpath, count, _, err = preview_edit_file(path, target_text, replacement, cwd)
-    if err:
-        return {"path": str(fpath), "error": err}
+    """Exact-string edit (or an all-or-nothing list of edits). Fails instead of guessing on ambiguity."""
+    fpath = resolve_path(path, cwd)
+    if not fpath.exists() or not fpath.is_file():
+        return {"path": str(fpath), "error": f"File not found: {fpath}"}
     try:
         old = fpath.read_text(encoding="utf-8", errors="replace")
-        new = old.replace(target_text, replacement)
+        plan = edits if edits is not None else [{"target": target_text, "replacement": replacement, "replace_all": replace_all}]
+        new, count, err = _apply_edits(old, plan)
+        if err:
+            return {"path": str(fpath), "error": err}
         fpath.write_text(new, encoding="utf-8")
         return {
             "status": "edited",
             "path": str(fpath),
             "replacements": count,
+            "edits_applied": len(plan),
         }
     except Exception as exc:
         return {"path": str(fpath), "error": f"Failed to edit file: {exc}"}

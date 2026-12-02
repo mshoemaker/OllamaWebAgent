@@ -10,6 +10,25 @@ Gives your local **Ollama** models a Claude Code / Antigravity-style terminal ex
 - **Resumable Sessions & Persistent Memory:** Auto-saved sessions (`ollama-web -r`, `/save`, `/sessions`, `/resume`) plus cross-session memory (`/remember`, `/memory`, `save_memory`).
 - **Enlist Claude Code or Antigravity:** Ask Ollama to consult Claude Code (`ask_claude`) or Antigravity (`ask_antigravity`) with `[y/N]` quota-safe approval, or call them directly via `/claude <prompt>` and `/agy <prompt>`.
 
+## Working Like Claude Code / Antigravity
+
+These behaviours make a small local model work carefully on real, multi-step tasks:
+
+| Feature | What it does |
+|---|---|
+| **Safe edits** | `edit_file` targets must be **unique** (or pass `replace_all: true`); `multi_edit` applies several edits to one file all-or-nothing. A file must be **read before it is edited**, and an edit is refused if the file **changed on disk** since it was read. |
+| **Self-verification** | `view_image` lets the model look at images it produced (rendered frames, charts, thumbnails); non-vision models get a description from a local vision model. **Post-edit checks** run after every edit (Python `py_compile` and JSON syntax by default; add your own in `.ollama-web/hooks.json`, see `hooks.example.json`) and failures go straight back to the model. |
+| **Plans & loop guard** | `todo_write` keeps a visible task list (shown to the model every step, `/todo` for you). Step budget is 40 per turn; a **loop guard** blocks the 3rd identical call and stops after 4 failing calls in a row. |
+| **Background jobs** | `run_command background:true` runs detached with an **exit-code marker**; the model gets an **automated notice when a job finishes**, can `wait_for_job` until a log line matches a regex, chain jobs with `after_pid`, and `stop_job` (whole process tree). Finished jobs are also announced at your prompt. |
+| **Permission modes** | `--mode` / `/mode`: `plan` (read-only, proposes a plan), `ask` (default; approve every action), `accept-edits` (file edits inside the working folder auto-approved), `auto` (everything auto-approved **except high-stakes actions**: deletes, `git push/reset/clean`, scheduled tasks, uploads/publishing, outward network writes, cloud consults, and writes outside the working folder). |
+| **Context management** | Auto-compacts at ~80% of `num_ctx`, keeping the **last turns verbatim**. Huge tool outputs are saved to `scratch/tool_outputs/` and the model sees head/tail + a path it can `read_file`. |
+| **Reliable shells** | `run_command` takes `shell: powershell | cmd | bash` and always returns the **real exit code** (PowerShell native-stderr is never fatal). The model is told to write multi-line work into `scratch/` scripts instead of fragile inline commands. |
+| **Local expert first** | `ask_local_expert` consults a bigger local model (`qwen3-coder:30b`, `gemma4:26b`, ... or `OLLAMA_WEB_EXPERT_MODEL`) before spending cloud quota on Claude/Antigravity. |
+| **Typed memory** | `save_memory` stores a type (`user`, `feedback`, `project`, `reference`) plus **Why** and **How to apply**; memory is grouped by type in the prompt. |
+| **Git & skills** | `git_status` tool + "never commit/push unless asked" rule. Skills can declare `when_to_use:` and `args:` in front-matter; the model sees the skill list and can `load_skill` itself. |
+
+Tests: `.venv\Scripts\python.exe tests\test_agentic.py`
+
 ## Quick Start
 
 ```powershell
