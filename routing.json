@@ -1,0 +1,10 @@
+{
+  "_comment": "Per-prompt model routing. mode: auto = switch on clear signals (image attached, real coding task) and ASK on weaker ones (planning/analysis); suggest = always ask; off = never. Lists are in order of preference; only installed, tool-capable models are used. On a 6 GB GPU the 26-30B models run partly on CPU (minutes per answer) - put qwen2.5-coder:7b first under code if you prefer speed over quality.",
+  "mode": "auto",
+  "default": "",
+  "vision": ["qwen3.5:4b", "gemma4:12b", "gemma4:26b"],
+  "code": ["qwen3-coder:30b", "qwen2.5-coder:7b"],
+  "reasoning": ["gemma4:26b", "qwen3.8:27b", "gemma4:12b"],
+  "quiet_turns_after_decline": 4,
+  "return_to_default_after_general_turns": 2
+}

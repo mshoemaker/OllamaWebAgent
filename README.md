@@ -27,7 +27,21 @@ These behaviours make a small local model work carefully on real, multi-step tas
 | **Typed memory** | `save_memory` stores a type (`user`, `feedback`, `project`, `reference`) plus **Why** and **How to apply**; memory is grouped by type in the prompt. |
 | **Git & skills** | `git_status` tool + "never commit/push unless asked" rule. Skills can declare `when_to_use:` and `args:` in front-matter; the model sees the skill list and can `load_skill` itself. |
 
-Tests: `.venv\Scripts\python.exe tests\test_agentic.py`
+### Automatic model routing
+
+Before each prompt the agent picks the most suitable installed model with fast keyword/folder rules (no extra model call), configured in [`routing.json`](routing.json):
+
+| Signal | Behaviour |
+|---|---|
+| Image attached and the current model can't see | switches to a vision model (even if pinned) |
+| Clear coding task (stack trace, failing tests, code fences, file names; or code words inside a code repo) | **switches** to the code model and says so in one line |
+| Weaker coding hint, or a planning/analysis question | **asks**: `[y]es / [N]o / [a]lways for this kind of task` (a "no" keeps it quiet for 4 turns) |
+| Two everyday prompts in a row on a big model | switches back to the fast default model |
+| The model struggled (loop guard or 3+ failed tool calls) | offers to load a bigger model for the next try |
+
+It never switches in the middle of a task (an open task list turns a switch into a question). `-m <model>` or `/model <name>` pins a model and pauses routing; `/model auto` resumes; `/router auto|suggest|off` changes the behaviour; `/router` shows what's installed per category. In `--plain/--json` one-shots only automatic switches happen (no prompts).
+
+Tests: `.venv\Scripts\python.exe tests\test_agentic.py` and `tests\test_router.py`
 
 ## Quick Start
 

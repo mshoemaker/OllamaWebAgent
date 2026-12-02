@@ -32,6 +32,7 @@ from .extras import (
     tail_job_log,
 )
 from .memory import MemoryStore, SessionStore
+from .router import ModelRouter, RouteDecision
 from .search import (
     DEFAULT_ALWAYS_PROMPT_SUBSTRINGS,
     WebToolbox,
@@ -83,6 +84,7 @@ HISTORY_FILE = Path(
 
 ALL_SLASH_COMMANDS = [
     "/help",
+    "/router",
     "/mode",
     "/todo",
     "/go",
@@ -884,6 +886,59 @@ def _make_approval_handler(
     return on_approval_needed
 
 
+def _route_before_turn(console: Console, agent: OllamaWebAgent, prompt: str, has_images: bool,
+                       interactive: bool) -> None:
+    """Auto-switch on clear signals, or ask the user when a different model might do better."""
+    router: ModelRouter | None = getattr(agent, "router", None)
+    if router is None:
+        return
+    mid_task = any(i["status"] != "completed" for i in agent.todos.items)
+    d = router.decide(prompt, has_images, agent.cwd, mid_task=mid_task)
+    _apply_route(console, agent, router, d, interactive)
+
+
+def _apply_route(console: Console, agent: OllamaWebAgent, router: ModelRouter, d: RouteDecision,
+                 interactive: bool, after_turn: bool = False) -> None:
+    if d.action == "stay" or not d.target:
+        return
+    if d.action == "switch":
+        old = agent.model
+        agent.set_model(d.target)
+        console.print(f"[dim cyan]Switching model {old} -> {d.target} ({d.reason}). "
+                      "/model <name> pins a model, /router off disables auto-routing.[/dim cyan]")
+        return
+    # suggestion
+    if not interactive or not sys.stdin.isatty():
+        console.print(f"[dim]Tip: {d.target} may handle this better ({d.reason}). Use -m {d.target}.[/dim]")
+        return
+    note = "Loading it takes a moment (large models also run partly on CPU)."
+    if after_turn:
+        q = (f"[bold yellow]{d.reason}. Load {d.target} for the next try? "
+             "[y]es / [N]o / [a]lways for this kind of task: [/bold yellow]")
+    else:
+        q = (f"[bold yellow]{d.target} might be better here ({d.reason}). {note}\n"
+             f"Switch from {agent.model}? [y]es / [N]o / [a]lways for {d.category} tasks: [/bold yellow]")
+    try:
+        ans = console.input(q)
+    except (KeyboardInterrupt, EOFError):
+        ans = "n"
+    if router.record_answer(d, ans):
+        old = agent.model
+        agent.set_model(d.target)
+        console.print(f"[green]Switched {old} -> {d.target}.[/green]"
+                      + (" Say 'try again' (or re-ask) to retry with it." if after_turn else ""))
+    else:
+        console.print(f"[dim]Staying on {agent.model}.[/dim]")
+
+
+def _route_after_turn(console: Console, agent: OllamaWebAgent, interactive: bool) -> None:
+    router: ModelRouter | None = getattr(agent, "router", None)
+    if router is None or not agent.last_turn_struggled:
+        return
+    d = router.after_turn(True, agent.cwd)
+    _apply_route(console, agent, router, d, interactive, after_turn=True)
+
+
 def _run_turn(
     console: Console,
     agent: OllamaWebAgent,
@@ -1211,6 +1266,7 @@ def _repl(
                     "  /unload                  Evict Ollama models from GPU VRAM immediately\n"
                     "  /mode [plan|ask|accept-edits|auto]  Show or switch permission mode\n"
                     "  /todo                    Show the agent's current task list\n"
+                    "  /router [auto|suggest|off]  Show or set automatic model routing (/model auto resumes it)\n"
                     "  /jobs                    List recent background jobs & their log files\n"
                     "  /tail [job#|PID] [lines] Show latest output lines of a background job log\n"
                     "  /kill <PID>              Stop a running background job process tree\n"
@@ -1473,6 +1529,12 @@ def _repl(
                         "high-stakes: deletes, git push, scheduled tasks, uploads, cloud consults)"
                     )
                 continue
+            elif cmd == "/router":
+                if arg.strip() in ("auto", "suggest", "off"):
+                    agent.router.mode = arg.strip()
+                    agent.router.pinned = False
+                console.print(agent.router.status())
+                continue
             elif cmd == "/todo":
                 console.print(agent.todos.render() or "[dim]No task list yet.[/dim]")
                 continue
@@ -1620,8 +1682,13 @@ def _repl(
                 if not arg:
                     console.print(f"Current model: [bold]{agent.model}[/bold]. Usage: /model <name>")
                     continue
-                caps = agent.model_capabilities(arg)
-                agent.model = arg
+                if arg.strip().lower() == "auto":
+                    agent.router.pinned = False
+                    console.print("[green]Auto model routing resumed.[/green]\n" + agent.router.status())
+                    continue
+                caps = agent.set_model(arg)
+                agent.router.pinned = True
+                console.print("[dim](Model pinned - auto-routing paused. /model auto resumes it.)[/dim]")
                 if caps and "tools" not in caps:
                     console.print(
                         f"[yellow]Warning:[/yellow] '{arg}' does not advertise native tool calling (capabilities: {caps})."
@@ -1759,6 +1826,7 @@ def _repl(
         turn_images = [b64 for b64, _ in pending_images] if pending_images else None
         pending_images.clear()
 
+        _route_before_turn(console, agent, prompt, bool(turn_images), interactive=True)
         rc = _run_turn(
             console,
             agent,
@@ -1767,6 +1835,7 @@ def _repl(
             show_thinking=show_thinking,
             auto_yes=auto_yes,
         )
+        _route_after_turn(console, agent, interactive=True)
         if rc == 0:
             if not current_session_id:
                 current_session_id = session_store.make_new_id(prompt)
@@ -1857,6 +1926,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Run Ollama on CPU only (num_gpu=0, uses 0 MiB VRAM so GPU jobs run undisturbed).",
     )
     parser.add_argument(
+        "--router",
+        choices=["auto", "suggest", "off"],
+        default=None,
+        help="Model routing: auto (switch on clear signals, ask on weaker ones; default), suggest (always ask), off. "
+        "Passing -m pins that model.",
+    )
+    parser.add_argument(
         "--mode",
         choices=["plan", "ask", "accept-edits", "auto"],
         default=os.environ.get("OLLAMA_WEB_MODE", "ask"),
@@ -1929,6 +2005,7 @@ def main(argv: list[str] | None = None) -> int:
         permission_mode=args.mode,
     )
     agent.on_notice = lambda text: console.print(f"[dim cyan]{text}[/dim cyan]")
+    agent.router = ModelRouter(agent, default_model=selected_model, pinned=args.model is not None, mode=args.router)
 
     if args.status:
         _print_status(console, agent)
@@ -1957,6 +2034,12 @@ def main(argv: list[str] | None = None) -> int:
                     loaded.get("last_sources") or [],
                 )
         question = " ".join(args.prompt).strip()
+        if not (args.plain or args.as_json):
+            _route_before_turn(console, agent, question, bool(cli_images), interactive=False)
+        elif agent.router.mode != "off" and not agent.router.pinned:
+            d = agent.router.decide(question, bool(cli_images), agent.cwd)
+            if d.action == "switch":
+                agent.set_model(d.target)
         rc = _run_turn(
             console,
             agent,

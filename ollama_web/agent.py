@@ -748,6 +748,8 @@ class OllamaWebAgent:
         self.auto_compact = True
         self.on_notice: Callable[[str], None] | None = None
         self._pending_images: list[str] = []
+        self.last_turn_struggled = False
+        self.last_turn_failures = 0
         self.project_context_files: list[Path] = []
         self.project_context_block: str = ""
         self.refresh_project_context()
@@ -1081,6 +1083,19 @@ class OllamaWebAgent:
         ok, _, before, after = self.compact_history(keep_last=8)
         if ok and self.on_notice:
             self.on_notice(f"Context was {int(threshold * 100)}%+ full - auto-compacted {before} messages to {after}.")
+
+    def set_model(self, name: str) -> list[str]:
+        """Switch model between turns. Images in history are replaced by a note if the new model can't see them."""
+        self.model = name
+        caps = self.model_capabilities(name)
+        if "vision" not in caps:
+            for m in self.messages:
+                if m.get("images"):
+                    m.pop("images", None)
+                    note = "[image omitted - current model has no vision]"
+                    m["content"] = f"{m.get('content') or ''}\n{note}".strip()
+        self.last_prompt_tokens = 0
+        return caps
 
     def _installed_model_names(self) -> list[str]:
         try:
@@ -1450,6 +1465,8 @@ class OllamaWebAgent:
         t0 = time.perf_counter()
         self._maybe_auto_compact()
         self.guard.reset()
+        self.last_turn_failures = 0
+        self.last_turn_struggled = False
         self.messages[0] = {"role": "system", "content": self._system_prompt()}
 
         notices = self.jobs.poll_finished("model")
@@ -1500,6 +1517,9 @@ class OllamaWebAgent:
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
                 final_answer = (msg.get("content") or "").strip()
+                # some coder models leave dangling tool-call tags in plain answers
+                for tag in ("<tool_call>", "</tool_call>", "<|im_end|>"):
+                    final_answer = final_answer.replace(tag, "").rstrip()
                 self.messages.append({"role": "assistant", "content": final_answer})
                 break
 
@@ -1554,6 +1574,10 @@ class OllamaWebAgent:
                 ok = not tool_output.get("error") and tool_output.get("status") not in (
                     "denied_by_user", "blocked_repeat", "timeout", "error")
                 warn = self.guard.record_result(ok)
+                if not ok and tool_output.get("status") != "denied_by_user":
+                    self.last_turn_failures += 1
+                if warn or tool_output.get("status") == "blocked_repeat":
+                    self.last_turn_struggled = True
                 if warn:
                     tool_output["loop_warning"] = warn
 
@@ -1587,6 +1611,8 @@ class OllamaWebAgent:
                     }
                 )
 
+        if self.last_turn_failures >= 3:
+            self.last_turn_struggled = True
         ordered_sources = sorted(
             sources_by_url.values(),
             key=lambda s: (0 if s["action"] in ("fetched", "pdf") else 1),
