@@ -12,3 +12,4 @@ downloads/
 sessions/
 memory.json
 logs/
+.input_history

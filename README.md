@@ -39,13 +39,19 @@ ollama-web --status
 
 ## Interactive Commands
 
-### Workspace & Vision
+### Workspace, Bookmarks & Vision
+- `/go [alias]` — jump to a bookmarked repo (`video`, `whatif`, `agent`; manage with `--add` / `--remove` in [projects.json](file:///D:/Sandbox/OllamaWebAgent/projects.json))
 - `/cd <folder>` — switch working directory and auto-load `CLAUDE.md`/`GEMINI.md`/`AGENTS.md`
+- `/git-all` (or `ollama-web --git-all`) — check branch & push/commit sync status across all bookmarked repos
+- `/skills` / `/skill <name> [notes]` — list and run reusable `.md` prompt skills in `skills/`
+- `/copy [code|#]` — copy last answer, last fenced code block, or source URL `#` straight to Windows clipboard
+- `/open <# or url>` — open source `#` or any URL in your browser (and copy it to clipboard)
 - `/context` — show working directory, loaded project docs, and context token usage
 - `/compact` — summarize conversation history to free up context window
 - `/image <path> [question]` — attach a local image (or immediately ask about it)
 - `/paste [question]` — grab a screenshot from your Windows clipboard
 - `/clear-images` — clear queued image attachments
+- **Terminal input (`prompt_toolkit`):** persistent Up/Down history across restarts, Tab completion for `/commands`, `/model`, `/go`, and `/skill`, plus multi-line paste.
 
 ### Sessions & Memory
 - `/save [name]` — save/rename the current conversation
@@ -64,7 +70,8 @@ ollama-web --status
 - `/model <name>` / `/models` / `/note <model> <comment>` — switch models and edit "Best Used For" notes
 - `/allow [prefix]` / `/allow --remove <prefix>` — manage pre-approved commands ([approved_commands.json](file:///D:/Sandbox/OllamaWebAgent/approved_commands.json))
 - `/actions` — toggle file writes, downloads, and shell commands on/off
-- `/gpu` / `/cpu` / `/unload` / `/jobs` — check GPU VRAM, toggle CPU-only mode (`num_gpu=0`, 0 MiB VRAM — great while Qwen3-TTS uses your GPU; also `--cpu`), evict Ollama VRAM on demand, and track background GPU/render jobs
+- `/gpu` / `/cpu` / `/unload` / `/jobs` / `/tail` / `/kill` — check GPU VRAM, toggle CPU-only mode (`num_gpu=0`, 0 MiB VRAM), evict Ollama VRAM on demand, and monitor/stop background GPU/render jobs
+- `/stats` (alias `/tokens`) — show per-turn & cumulative session token usage and `tok/s`
 - `/think` — toggle model reasoning mode on/off
 - `/search <query>` / `/fetch <url>` / `/download <url> [dest]` / `/sources` — direct web tools
 - `/status` / `/clear` / `/exit`

@@ -19,6 +19,18 @@ from rich.text import Text
 
 from .agent import OllamaWebAgent, ToolEvent
 from .consultants import consult_antigravity, consult_claude, find_antigravity, find_claude
+from .extras import (
+    copy_to_clipboard,
+    extract_code_blocks,
+    git_status_for_repo,
+    kill_job_pid,
+    list_skills,
+    load_projects,
+    load_skill,
+    open_in_browser,
+    save_projects,
+    tail_job_log,
+)
 from .memory import MemoryStore, SessionStore
 from .search import (
     DEFAULT_ALWAYS_PROMPT_SUBSTRINGS,
@@ -59,6 +71,62 @@ MEMORY_FILE = Path(
 LOGS_DIR = Path(
     os.environ.get("OLLAMA_WEB_LOGS_DIR", str(PROJECT_ROOT / "logs"))
 )
+PROJECTS_FILE = Path(
+    os.environ.get("OLLAMA_WEB_PROJECTS_FILE", str(PROJECT_ROOT / "projects.json"))
+)
+SKILLS_DIR = Path(
+    os.environ.get("OLLAMA_WEB_SKILLS_DIR", str(PROJECT_ROOT / "skills"))
+)
+HISTORY_FILE = Path(
+    os.environ.get("OLLAMA_WEB_HISTORY_FILE", str(PROJECT_ROOT / ".input_history"))
+)
+
+ALL_SLASH_COMMANDS = [
+    "/help",
+    "/go",
+    "/cd",
+    "/git-all",
+    "/copy",
+    "/open",
+    "/skills",
+    "/skill",
+    "/tail",
+    "/kill",
+    "/jobs",
+    "/gpu",
+    "/cpu",
+    "/unload",
+    "/claude",
+    "/agy",
+    "/antigravity",
+    "/image",
+    "/paste",
+    "/clear-images",
+    "/context",
+    "/compact",
+    "/save",
+    "/sessions",
+    "/resume",
+    "/delete",
+    "/remember",
+    "/memory",
+    "/forget",
+    "/model",
+    "/models",
+    "/note",
+    "/allow",
+    "/actions",
+    "/think",
+    "/search",
+    "/fetch",
+    "/download",
+    "/sources",
+    "/stats",
+    "/tokens",
+    "/status",
+    "/clear",
+    "/exit",
+]
 
 
 def _load_allowlist() -> tuple[list[str], list[str]]:
@@ -343,12 +411,13 @@ def _print_jobs(console: Console) -> None:
         console.print("[dim]No background jobs recorded yet.[/dim]")
         return
     table = Table(title="Recent Background Jobs", show_header=True)
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
     table.add_column("PID", justify="right", no_wrap=True)
     table.add_column("State", no_wrap=True)
     table.add_column("Started", style="dim", no_wrap=True)
     table.add_column("Command")
     table.add_column("Log File", style="blue")
-    for mf in metas:
+    for idx, mf in enumerate(metas, 1):
         try:
             data = json.loads(mf.read_text(encoding="utf-8"))
         except Exception:
@@ -356,13 +425,125 @@ def _print_jobs(console: Console) -> None:
         pid = int(data.get("pid") or 0)
         alive = _is_pid_running(pid) if pid else False
         table.add_row(
+            str(idx),
             str(pid),
             "[green]RUNNING[/green]" if alive else "[dim]DONE[/dim]",
             str(data.get("started_at", "")).replace("T", " ")[:16],
-            str(data.get("command", ""))[:55],
+            str(data.get("command", ""))[:50],
             str(data.get("log_file", "")),
         )
     console.print(table)
+    console.print("[dim]Use /tail [job# or PID] to inspect logs, or /kill <PID> to stop a running job.[/dim]")
+
+
+def _print_projects(console: Console, current_cwd: Path) -> None:
+    projects = load_projects(PROJECTS_FILE)
+    if not projects:
+        console.print("[dim]No project bookmarks yet. Add one with: /go --add <alias> <path>[/dim]")
+        return
+    table = Table(title="Bookmarked Projects", show_header=True)
+    table.add_column("Alias", style="bold cyan", no_wrap=True)
+    table.add_column("Path")
+    cur_str = str(current_cwd.resolve()).lower()
+    for alias, path_str in sorted(projects.items()):
+        marker = " *" if Path(path_str).resolve().__str__().lower() == cur_str else ""
+        table.add_row(f"{alias}{marker}", path_str)
+    console.print(table)
+    console.print(f"[dim]Jump with /go <alias>, or add via /go --add <alias> <path> (saved in {PROJECTS_FILE})[/dim]")
+
+
+def _print_git_all(console: Console) -> None:
+    projects = load_projects(PROJECTS_FILE)
+    if not projects:
+        console.print("[dim]No bookmarked projects to check. Add repos via /go --add <alias> <path>.[/dim]")
+        return
+    table = Table(title="Multi-Repo Git Status", show_header=True)
+    table.add_column("Alias", style="bold cyan", no_wrap=True)
+    table.add_column("State", no_wrap=True)
+    table.add_column("Branch")
+    table.add_column("Details")
+    for alias, repo_path in sorted(projects.items()):
+        info = git_status_for_repo(alias, repo_path)
+        st = info["state"]
+        badge = (
+            "[green]CLEAN[/green]"
+            if st == "CLEAN"
+            else "[yellow]NEEDS SYNC[/yellow]"
+            if st == "NEEDS_SYNC"
+            else f"[red]{st}[/red]"
+        )
+        table.add_row(alias, badge, info["branch"], info["details"])
+    console.print(table)
+
+
+def _print_skills(console: Console) -> None:
+    skills = list_skills(SKILLS_DIR)
+    if not skills:
+        console.print(f"[dim]No skills found in {SKILLS_DIR}. Add any `.md` prompt file there.[/dim]")
+        return
+    table = Table(title=f"Available Skills ({len(skills)})", show_header=True)
+    table.add_column("Skill", style="bold cyan", no_wrap=True)
+    table.add_column("Description")
+    for s in skills:
+        table.add_row(s["name"], s["description"])
+    console.print(table)
+    console.print(f"[dim]Run with `/skill <name> [extra instructions]` (folder: {SKILLS_DIR})[/dim]")
+
+
+def _build_prompt_session(agent: OllamaWebAgent) -> Any | None:
+    """Create a prompt_toolkit session with persistent history, Tab completion, and multi-line paste."""
+    if not sys.stdin.isatty():
+        return None
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.history import FileHistory
+
+        cached_models: list[str] = []
+        try:
+            cached_models = [m["name"] for m in agent.list_models()]
+        except Exception:
+            pass
+
+        class _SlashCompleter(Completer):
+            def get_completions(self, document, complete_event):
+                text = document.text_before_cursor
+                if not text.startswith("/"):
+                    return
+                if " " not in text:
+                    low = text.lower()
+                    for cmd in ALL_SLASH_COMMANDS:
+                        if cmd.startswith(low):
+                            yield Completion(cmd, start_position=-len(text))
+                    return
+
+                parts = text.split(maxsplit=1)
+                cmd = parts[0].lower()
+                rest = parts[1]
+                if " " in rest:
+                    return
+                rest_low = rest.lower()
+                if cmd == "/model":
+                    for m in cached_models:
+                        if m.lower().startswith(rest_low):
+                            yield Completion(m, start_position=-len(rest))
+                elif cmd == "/go":
+                    for alias in sorted(load_projects(PROJECTS_FILE).keys()):
+                        if alias.lower().startswith(rest_low):
+                            yield Completion(alias, start_position=-len(rest))
+                elif cmd == "/skill":
+                    for s in list_skills(SKILLS_DIR):
+                        if s["name"].lower().startswith(rest_low):
+                            yield Completion(s["name"], start_position=-len(rest))
+
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        return PromptSession(
+            history=FileHistory(str(HISTORY_FILE)),
+            completer=_SlashCompleter(),
+            complete_while_typing=False,
+        )
+    except Exception:
+        return None
 
 
 def _print_gpu(console: Console, agent: OllamaWebAgent) -> None:
@@ -931,12 +1112,21 @@ def _repl(
                 "Switch to a vision model with `/model qwen3.5:4b` or `/model gemma4:12b`."
             )
 
+    prompt_session = _build_prompt_session(agent)
+    try:
+        from prompt_toolkit.formatted_text import HTML as _PT_HTML
+    except Exception:
+        _PT_HTML = None
+
     while True:
         try:
             if pending_images:
                 labels = ", ".join(lbl for _, lbl in pending_images)
                 console.print(f"[magenta]Attached ({len(pending_images)}): {labels}[/magenta] [dim](/clear-images to drop)[/dim]")
-            prompt = console.input("[bold green]you>[/bold green] ").strip()
+            if prompt_session is not None and _PT_HTML is not None:
+                prompt = prompt_session.prompt(_PT_HTML("<ansigreen><b>you&gt;</b></ansigreen> ")).strip()
+            else:
+                prompt = console.input("[bold green]you>[/bold green] ").strip()
         except (KeyboardInterrupt, EOFError):
             console.print("\n[dim]Bye![/dim]")
             return 0
@@ -959,8 +1149,14 @@ def _repl(
                 return 0
             if cmd == "/help":
                 console.print(
-                    "[bold]Workspace & Vision:[/bold]\n"
+                    "[bold]Workspace, Bookmarks & Vision:[/bold]\n"
+                    "  /go [alias]              Jump to a bookmarked project (/go video|whatif|agent, --add, --remove)\n"
                     "  /cd <folder>             Switch working directory & auto-load CLAUDE.md/GEMINI.md/AGENTS.md\n"
+                    "  /git-all                 Check git branch/sync status across all bookmarked repos\n"
+                    "  /skills                  List reusable prompt skills in skills/\n"
+                    "  /skill <name> [notes]    Run a reusable skill prompt with optional extra instructions\n"
+                    "  /copy [code|#]           Copy last answer, last code block ('code'), or source # to clipboard\n"
+                    "  /open <# or url>         Open source # or URL in your browser (and copy URL to clipboard)\n"
                     "  /context                 Show working directory, loaded project docs & context token usage\n"
                     "  /compact                 Summarize conversation history to free up context window\n"
                     "  /image <path> [question] Attach a local image (or immediately ask about it)\n"
@@ -987,6 +1183,8 @@ def _repl(
                     "  /cpu                     Toggle CPU-only mode (0 MiB VRAM so GPU jobs like Qwen3-TTS run full speed)\n"
                     "  /unload                  Evict Ollama models from GPU VRAM immediately\n"
                     "  /jobs                    List recent background jobs & their log files\n"
+                    "  /tail [job#|PID] [lines] Show latest output lines of a background job log\n"
+                    "  /kill <PID>              Stop a running background job process tree\n"
                     "  /think                   Toggle model thinking mode on/off\n"
                     "  /search <query>          Run a direct SearXNG search (no LLM)\n"
                     "  /fetch <url>             Fetch & preview cleaned text from a URL or online PDF\n"
@@ -1237,6 +1435,127 @@ def _repl(
             elif cmd == "/jobs":
                 _print_jobs(console)
                 continue
+            elif cmd == "/tail":
+                t_parts = arg.split()
+                selector = t_parts[0] if len(t_parts) >= 1 else "latest"
+                n_lines = int(t_parts[1]) if len(t_parts) >= 2 and t_parts[1].isdigit() else 30
+                ok, title, body = tail_job_log(LOGS_DIR, selector=selector, lines=n_lines)
+                if not ok:
+                    console.print(f"[yellow]{body}[/yellow]")
+                else:
+                    console.print(Panel(Text(body), title=title, border_style="blue"))
+                continue
+            elif cmd == "/kill":
+                if not arg or not arg.strip().isdigit():
+                    console.print("Usage: /kill <PID>  (run /jobs to see PIDs)")
+                    continue
+                target_pid = int(arg.strip())
+                ans = console.input(f"[bold yellow]Stop background job PID {target_pid}? [y/N]: [/bold yellow]").strip().lower()
+                if ans not in ("y", "yes"):
+                    console.print("[dim]Cancelled.[/dim]")
+                    continue
+                ok, msg = kill_job_pid(target_pid)
+                console.print(f"[green]{msg}[/green]" if ok else f"[red]{msg}[/red]")
+                continue
+            elif cmd == "/go":
+                if not arg:
+                    _print_projects(console, agent.cwd)
+                    continue
+                projects = load_projects(PROJECTS_FILE)
+                if arg.startswith("--add "):
+                    add_parts = arg[len("--add "):].strip().split(maxsplit=1)
+                    if len(add_parts) < 2:
+                        console.print("Usage: /go --add <alias> <folder_path>")
+                        continue
+                    alias, folder = add_parts[0].lower(), add_parts[1].strip('"').strip("'")
+                    projects[alias] = folder
+                    save_projects(PROJECTS_FILE, projects)
+                    console.print(f"[green]Bookmarked:[/green] {alias} -> {folder}")
+                    continue
+                if arg.startswith("--remove "):
+                    alias = arg[len("--remove "):].strip().lower()
+                    if alias in projects:
+                        projects.pop(alias)
+                        save_projects(PROJECTS_FILE, projects)
+                        console.print(f"[dim]Removed bookmark '{alias}'.[/dim]")
+                    else:
+                        console.print(f"[yellow]Bookmark not found:[/yellow] {alias}")
+                    continue
+                alias = arg.strip().lower()
+                if alias not in projects:
+                    console.print(f"[yellow]Unknown project alias '{alias}'. Run /go to list bookmarks.[/yellow]")
+                    continue
+                ok, info = agent.set_cwd(projects[alias])
+                if not ok:
+                    console.print(f"[red]{info}[/red]")
+                else:
+                    ctx_list = ", ".join(p.name for p in agent.project_context_files) or "none"
+                    console.print(
+                        f"[green]Switched to [{alias}]:[/green] [bold]{info}[/bold] "
+                        f"[dim](project context: {ctx_list})[/dim]"
+                    )
+                continue
+            elif cmd == "/git-all":
+                _print_git_all(console)
+                continue
+            elif cmd == "/copy":
+                last_asst = next(
+                    (m.get("content", "") for m in reversed(agent.messages) if m.get("role") == "assistant" and m.get("content")),
+                    "",
+                )
+                target_arg = arg.strip().lower()
+                if target_arg == "code":
+                    blocks = extract_code_blocks(last_asst)
+                    if not blocks:
+                        console.print("[yellow]No fenced code block found in the last answer.[/yellow]")
+                        continue
+                    ok, msg = copy_to_clipboard(blocks[-1])
+                elif target_arg.isdigit():
+                    idx = int(target_arg)
+                    if 1 <= idx <= len(agent.last_sources):
+                        url = agent.last_sources[idx - 1]["url"]
+                        ok, msg = copy_to_clipboard(url)
+                        if ok:
+                            msg = f"Copied source #{idx}: {url}"
+                    else:
+                        console.print(f"[yellow]No source #{idx}. Run /sources to list sources.[/yellow]")
+                        continue
+                else:
+                    ok, msg = copy_to_clipboard(last_asst)
+                console.print(f"[green]{msg}[/green]" if ok else f"[red]{msg}[/red]")
+                continue
+            elif cmd == "/open":
+                if not arg:
+                    console.print("Usage: /open <source # or https://url>  (run /sources to see numbers)")
+                    continue
+                target_url = arg.strip()
+                if target_url.isdigit():
+                    idx = int(target_url)
+                    if 1 <= idx <= len(agent.last_sources):
+                        target_url = agent.last_sources[idx - 1]["url"]
+                    else:
+                        console.print(f"[yellow]No source #{idx}. Run /sources to see available sources.[/yellow]")
+                        continue
+                ok, msg = open_in_browser(target_url)
+                console.print(f"[green]{msg}[/green]" if ok else f"[red]{msg}[/red]")
+                continue
+            elif cmd == "/skills":
+                _print_skills(console)
+                continue
+            elif cmd == "/skill":
+                if not arg:
+                    _print_skills(console)
+                    continue
+                sk_parts = arg.split(maxsplit=1)
+                sk_name = sk_parts[0].strip()
+                sk_extra = sk_parts[1].strip() if len(sk_parts) > 1 else ""
+                ok, resolved_name, body = load_skill(SKILLS_DIR, sk_name)
+                if not ok:
+                    console.print(f"[yellow]{body}[/yellow]")
+                    continue
+                console.print(f"[cyan]Running skill:[/cyan] [bold]{resolved_name}[/bold]")
+                prompt = f"{body}\n\nUser request:\n{sk_extra}" if sk_extra else body
+                # Fall through to execute the skill prompt in the normal turn loop!
             elif cmd in ("/stats", "/tokens"):
                 _print_stats(console, agent)
                 continue
@@ -1515,6 +1834,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Output structured JSON with answer, tool calls, and sources.",
     )
     parser.add_argument(
+        "--git-all",
+        action="store_true",
+        help="Check git branch & sync status across all bookmarked projects and exit.",
+    )
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Show health status of Ollama, SearXNG, workspace, and installed models.",
@@ -1528,6 +1852,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.sessions:
         _print_sessions(console, session_store)
+        return 0
+
+    if args.git_all:
+        _print_git_all(console)
         return 0
 
     explicit_model = args.model is not None
