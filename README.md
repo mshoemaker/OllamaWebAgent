@@ -64,7 +64,7 @@ ollama-web --status
 - `/model <name>` / `/models` / `/note <model> <comment>` — switch models and edit "Best Used For" notes
 - `/allow [prefix]` / `/allow --remove <prefix>` — manage pre-approved commands ([approved_commands.json](file:///D:/Sandbox/OllamaWebAgent/approved_commands.json))
 - `/actions` — toggle file writes, downloads, and shell commands on/off
-- `/gpu` / `/unload` / `/jobs` — check GPU VRAM, evict Ollama from VRAM on demand, and track background GPU/render jobs (GPU-heavy jobs like Qwen3-TTS auto-unload Ollama VRAM before starting and stay unloaded while running)
+- `/gpu` / `/cpu` / `/unload` / `/jobs` — check GPU VRAM, toggle CPU-only mode (`num_gpu=0`, 0 MiB VRAM — great while Qwen3-TTS uses your GPU; also `--cpu`), evict Ollama VRAM on demand, and track background GPU/render jobs
 - `/think` — toggle model reasoning mode on/off
 - `/search <query>` / `/fetch <url>` / `/download <url> [dest]` / `/sources` — direct web tools
 - `/status` / `/clear` / `/exit`

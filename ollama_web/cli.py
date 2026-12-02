@@ -402,7 +402,7 @@ def _print_status(console: Console, agent: OllamaWebAgent) -> None:
     table.add_row(
         "Active Model",
         "[cyan]SELECTED[/cyan]",
-        f"{agent.model} (ctx={agent.num_ctx}, think={agent.think})",
+        f"{agent.model} (ctx={agent.num_ctx}, think={agent.think}, device={'CPU-only' if agent.cpu_only else 'GPU'})",
     )
     prefixes, _ = _load_allowlist()
     table.add_row(
@@ -871,14 +871,15 @@ def _repl(
         else "none"
     )
 
+    device_badge = "[yellow]CPU-only[/yellow]" if agent.cpu_only else "[green]GPU[/green]"
     console.print(
         Panel.fit(
             f"[bold cyan]Ollama Web & Workspace Agent[/bold cyan]\n"
-            f"Model: [bold]{agent.model}[/bold] | Search: {backend_badge} | "
+            f"Model: [bold]{agent.model}[/bold] ({device_badge}) | Search: {backend_badge} | "
             f"Think: [bold]{'on' if agent.think else 'off'}[/bold] | Actions: {actions_badge}\n"
             f"Dir: [bold]{agent.cwd}[/bold] (context: {proj_badge}) | "
             f"Memory: [bold]{mem_count}[/bold] | Sessions: [bold]{session_count}[/bold]\n"
-            f"[dim]Type your question, or /help (/cd, /image, /paste, /compact, /save, /resume, /models, /exit)[/dim]",
+            f"[dim]Type your question, or /help (/cd, /image, /paste, /compact, /cpu, /save, /resume, /exit)[/dim]",
             border_style="cyan",
         )
     )
@@ -950,6 +951,7 @@ def _repl(
                     "  /allow [prefix]          View/add pre-approved commands (/allow --remove <prefix>)\n"
                     "  /actions                 Toggle file writes, downloads & command execution on/off\n"
                     "  /gpu                     Show GPU VRAM usage & loaded Ollama models\n"
+                    "  /cpu                     Toggle CPU-only mode (0 MiB VRAM so GPU jobs like Qwen3-TTS run full speed)\n"
                     "  /unload                  Evict Ollama models from GPU VRAM immediately\n"
                     "  /jobs                    List recent background jobs & their log files\n"
                     "  /think                   Toggle model thinking mode on/off\n"
@@ -1176,6 +1178,16 @@ def _repl(
                 continue
             elif cmd == "/gpu":
                 _print_gpu(console, agent)
+                continue
+            elif cmd == "/cpu":
+                agent.set_cpu_only(not agent.cpu_only)
+                if agent.cpu_only:
+                    console.print(
+                        "[yellow]CPU-only mode: ON[/yellow] (0 MiB VRAM — safe to chat while Qwen3-TTS uses your GPU).\n"
+                        "[dim]Tip: `/model qwen3.5:2b` is the fastest model on CPU.[/dim]"
+                    )
+                else:
+                    console.print("[green]CPU-only mode: OFF[/green] (GPU acceleration restored on next turn).")
                 continue
             elif cmd == "/unload":
                 unloaded = agent.unload_vram()
@@ -1436,6 +1448,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Disable DuckDuckGo fallback if SearXNG is offline.",
     )
     parser.add_argument(
+        "--cpu",
+        action="store_true",
+        help="Run Ollama on CPU only (num_gpu=0, uses 0 MiB VRAM so GPU jobs run undisturbed).",
+    )
+    parser.add_argument(
         "--read-only",
         action="store_true",
         help="Disable write/edit, download_file, and run_command tools.",
@@ -1488,6 +1505,7 @@ def main(argv: list[str] | None = None) -> int:
         max_steps=args.max_steps,
         allow_actions=not args.read_only,
         memory_store=memory_store,
+        cpu_only=args.cpu,
     )
 
     if args.status:

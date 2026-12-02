@@ -504,6 +504,7 @@ class OllamaWebAgent:
         allow_actions: bool = True,
         memory_store: MemoryStore | None = None,
         cwd: Path | None = None,
+        cpu_only: bool = False,
     ) -> None:
         self.model = model
         self.ollama_url = ollama_url.rstrip("/")
@@ -514,6 +515,7 @@ class OllamaWebAgent:
         self.temperature = temperature
         self.allow_actions = allow_actions
         self.memory_store = memory_store
+        self.cpu_only = cpu_only
         self.cwd = (cwd or Path.cwd()).resolve()
         self.project_context_files: list[Path] = []
         self.project_context_block: str = ""
@@ -671,6 +673,11 @@ class OllamaWebAgent:
             pass
         return []
 
+    def set_cpu_only(self, enabled: bool) -> list[str]:
+        """Toggle CPU-only mode (num_gpu=0) and evict any currently loaded model so the switch takes effect cleanly."""
+        self.cpu_only = bool(enabled)
+        return self.unload_vram()
+
     def _call_ollama(
         self,
         messages_override: list[dict[str, Any]] | None = None,
@@ -679,15 +686,19 @@ class OllamaWebAgent:
         think_override: bool | None = None,
         keep_alive: int | str | None = None,
     ) -> tuple[dict[str, Any], int, int]:
+        options: dict[str, Any] = {
+            "num_ctx": self.num_ctx,
+            "temperature": self.temperature,
+        }
+        if self.cpu_only:
+            options["num_gpu"] = 0
+
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages_override if messages_override is not None else self.messages,
             "stream": True,
             "think": self.think if think_override is None else think_override,
-            "options": {
-                "num_ctx": self.num_ctx,
-                "temperature": self.temperature,
-            },
+            "options": options,
         }
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
