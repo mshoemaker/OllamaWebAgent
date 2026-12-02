@@ -13,7 +13,7 @@ import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
@@ -415,12 +415,51 @@ class WebToolbox:
                 "error": "Target URL is a binary PDF; try searching for an HTML version or summary.",
             }
 
-        # Extract title via BeautifulSoup
+        # Extract title & candidate download/file links via BeautifulSoup
         title = ""
+        download_links: list[dict[str, str]] = []
+        file_exts = (
+            ".exe", ".msi", ".zip", ".7z", ".tar.gz", ".tgz", ".gz", ".rar",
+            ".pdf", ".csv", ".json", ".txt", ".md", ".xml", ".yaml", ".yml",
+            ".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif",
+            ".mp3", ".wav", ".mp4", ".mkv", ".webm", ".stl", ".obj", ".3mf",
+            ".whl", ".iso", ".img", ".bin", ".apk", ".ps1", ".py", ".sh",
+        )
         try:
             soup = BeautifulSoup(raw_text, "html.parser")
             if soup.title and soup.title.string:
                 title = re.sub(r"\s+", " ", soup.title.string).strip()
+
+            seen_hrefs: set[str] = set()
+            for a in soup.find_all("a", href=True):
+                raw_href = str(a.get("href") or "").strip()
+                if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:")):
+                    continue
+                abs_url = urljoin(final_url, raw_href)
+                if abs_url in seen_hrefs:
+                    continue
+                low_url = abs_url.lower().split("?")[0]
+                link_text = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+                low_text = link_text.lower()
+                is_direct_file = any(low_url.endswith(ext) for ext in file_exts)
+                is_dl_hint = (
+                    "/releases/download/" in low_url
+                    or "raw.githubusercontent.com" in low_url
+                    or "/download" in low_url
+                    or "download" in low_text
+                )
+                if is_direct_file or is_dl_hint:
+                    seen_hrefs.add(abs_url)
+                    download_links.append(
+                        {
+                            "text": (link_text or Path(urlparse(abs_url).path).name)[:80],
+                            "url": abs_url,
+                            "direct_file": "yes" if is_direct_file else "maybe",
+                        }
+                    )
+            # Prioritize direct file links first
+            download_links.sort(key=lambda item: (0 if item["direct_file"] == "yes" else 1))
+            download_links = download_links[:25]
         except Exception:
             soup = None
 
@@ -458,12 +497,15 @@ class WebToolbox:
             }
 
         truncated = len(content) > max_chars
-        return {
+        payload: dict[str, Any] = {
             "url": final_url,
             "title": title or final_url,
             "content": content[:max_chars],
             "truncated": truncated,
         }
+        if download_links:
+            payload["download_links"] = download_links
+        return payload
 
     def download_file(
         self,

@@ -618,6 +618,7 @@ def _repl(
                     "  /think                   Toggle model thinking mode on/off\n"
                     "  /search <query>          Run a direct SearXNG search (no LLM)\n"
                     "  /fetch <url>             Fetch & preview cleaned text from a URL\n"
+                    "  /download <url> [dest]   Directly download a file to disk\n"
                     "  /sources                 Show sources from the last answer\n"
                     "  /status                  Check Ollama & SearXNG health\n"
                     "  /clear                   Start a fresh new conversation\n"
@@ -808,6 +809,25 @@ def _repl(
                     console.print(f"[red]{res['error']}[/red]")
                 else:
                     console.print(Panel(res["content"][:2000], title=res.get("title", arg)))
+                continue
+            if cmd == "/download":
+                dl_parts = arg.split(maxsplit=1)
+                if not dl_parts or not dl_parts[0]:
+                    console.print("Usage: /download <url> [destination_path]")
+                    continue
+                dl_url = dl_parts[0].strip()
+                dl_dest = dl_parts[1].strip() if len(dl_parts) > 1 else ""
+                with console.status(f"[yellow]Downloading {dl_url}...[/yellow]", spinner="dots"):
+                    res = agent.toolbox.download_file(dl_url, dl_dest)
+                if res.get("error"):
+                    console.print(f"[red]{res['error']}[/red]")
+                else:
+                    kb = res["bytes"] / 1024
+                    size_s = f"{kb / 1024:.2f} MB" if kb >= 1024 else f"{kb:.1f} KB"
+                    console.print(
+                        f"[green]Downloaded[/green] ({size_s}) -> [bold]{res['path']}[/bold]\n"
+                        f"[dim]SHA-256: {res['sha256']}[/dim]"
+                    )
                 continue
 
             console.print(f"[yellow]Unknown command: {cmd}. Type /help for options.[/yellow]")
