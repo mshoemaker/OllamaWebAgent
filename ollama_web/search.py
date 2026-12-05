@@ -24,6 +24,8 @@ warnings.filterwarnings("ignore", message=".*SOCKS support in urllib3.*")
 import trafilatura
 from bs4 import BeautifulSoup
 
+from .net import ddgs_settings, get_proxy, internet_client, local_client, network_failure
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -217,11 +219,18 @@ _CURL_META_MARKER = "__OLLAMA_WEB_CURL_META__"
 
 
 def _has_proxy_env() -> bool:
-    """Return True if an HTTP(S)/ALL proxy environment variable is configured."""
-    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
-        if (os.environ.get(key) or "").strip():
-            return True
-    return False
+    """Return True if a proxy is configured (OLLAMA_WEB_PROXY, HTTP(S)/ALL_PROXY, or the Windows system proxy)."""
+    return get_proxy().url is not None
+
+
+def _curl_proxy_args() -> list[str]:
+    """curl reads proxy env vars itself but not the Windows system proxy, so pass it explicitly."""
+    proxy = get_proxy().url
+    args = ["-x", proxy] if proxy else []
+    bundle = os.environ.get("OLLAMA_WEB_CA_BUNDLE", "").strip()
+    if bundle:
+        args += ["--cacert", bundle]
+    return args
 
 
 def _is_proxy_auth_error(exc: Exception | str) -> bool:
@@ -277,6 +286,7 @@ def _curl_get(
         "--max-time",
         str(max_time),
     ]
+    cmd.extend(_curl_proxy_args())
     if want_sspi:
         cmd.extend(["--proxy-anyauth", "-U", ":"])
 
@@ -349,6 +359,7 @@ def _curl_download(
         "--max-filesize",
         str(max_bytes),
     ]
+    cmd.extend(_curl_proxy_args())
     if want_sspi:
         cmd.extend(["--proxy-anyauth", "-U", ":"])
 
@@ -470,11 +481,32 @@ class WebToolbox:
         self.allow_ddg_fallback = allow_ddg_fallback
         self.timeout = timeout
         self._proxy_auth_required = False
+        # Circuit breaker: once the internet proves unreachable in a turn, later web calls fail fast
+        # (no churning through every backend again, which also trips corporate security alerts).
+        self.offline_reason = ""
+
+    def reset_turn(self) -> None:
+        """Clear the per-turn circuit breaker (called at the start of each user turn)."""
+        self.offline_reason = ""
+
+    def _offline(self, reason: str, **extra: Any) -> dict[str, Any]:
+        self.offline_reason = self.offline_reason or reason
+        return {
+            "error": f"NETWORK UNREACHABLE: this computer could not reach the internet - {self.offline_reason}",
+            "network_unreachable": True,
+            "instructions_for_assistant": (
+                "Do not retry web tools this turn and do not answer from memory. Tell the user plainly that "
+                "you could not reach the internet from this machine (quote the reason) and suggest running /net. "
+                "Never conclude that a place, person, or thing does not exist because you could not look it up."
+            ),
+            "results": [],
+            **extra,
+        }
 
     def check_searxng(self) -> tuple[bool, str]:
         """Return (is_healthy, detail_message) for the local SearXNG instance."""
         try:
-            with httpx.Client(timeout=4.0) as client:
+            with local_client(timeout=4.0) as client:
                 resp = client.get(
                     f"{self.searxng_url}/search",
                     params={"q": "test", "format": "json"},
@@ -510,7 +542,7 @@ class WebToolbox:
         if time_range and time_range.lower() in VALID_TIME_RANGES:
             params["time_range"] = time_range.lower()
 
-        with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
+        with local_client(timeout=self.timeout, follow_redirects=True) as client:
             resp = client.get(f"{self.searxng_url}/search", params=params)
             resp.raise_for_status()
             payload = resp.json()
@@ -552,7 +584,7 @@ class WebToolbox:
         timelimit = timelimit_map.get(time_range.lower()) if time_range else None
 
         results: list[SearchResult] = []
-        with DDGS() as ddgs:
+        with DDGS(**ddgs_settings()) as ddgs:
             raw = (
                 ddgs.news(query, timelimit=timelimit, max_results=max_results)
                 if news
@@ -672,6 +704,8 @@ class WebToolbox:
         query = (query or "").strip()
         if not query:
             return {"error": "Search query cannot be empty.", "results": []}
+        if self.offline_reason:
+            return self._offline(self.offline_reason)
 
         max_results = max(1, min(int(max_results or 8), 15))
         is_news = "news" in (categories or "").lower()
@@ -747,6 +781,11 @@ class WebToolbox:
                     if ddg_err:
                         parts.append(f"DuckDuckGo ({ddg_err})")
                     parts.append(f"curl RSS ({curl_exc})")
+                    # curl is the last resort (it can use the proxy with your Windows login), so if it
+                    # also fails to connect, this machine has no route out: stop searching this turn.
+                    reason = network_failure(curl_exc)
+                    if reason:
+                        return self._offline(f"{reason} [{'; '.join(parts)}]"[:900])
                     return {
                         "error": f"All search backends failed: {'; '.join(parts)}.",
                         "results": [],
@@ -760,6 +799,10 @@ class WebToolbox:
         }
         if note:
             payload["note"] = note
+        if not results:
+            payload["note"] = (note + " " if note else "") + (
+                "No results. That only means this search found nothing - it is NOT evidence the thing doesn't "
+                "exist. Try different wording, or tell the user you couldn't find it.")
         return payload
 
     def fetch_webpage(self, url: str, max_chars: int = 12000) -> dict[str, Any]:
@@ -769,6 +812,8 @@ class WebToolbox:
         if not ok:
             return {"url": url, "error": reason}
 
+        if self.offline_reason:
+            return {"url": url, **self._offline(self.offline_reason)}
         max_chars = max(1000, min(int(max_chars or 12000), 30000))
         headers = {
             "User-Agent": USER_AGENT,
@@ -784,7 +829,7 @@ class WebToolbox:
                 content_type = raw_ct.lower()
                 encoding = _extract_charset(raw_ct)
             else:
-                with httpx.Client(
+                with internet_client(
                     timeout=httpx.Timeout(30.0, connect=15.0),
                     follow_redirects=True,
                     headers=headers,
@@ -811,11 +856,17 @@ class WebToolbox:
                     content_type = raw_ct.lower()
                     encoding = _extract_charset(raw_ct)
                 except Exception as curl_exc:
+                    reason = network_failure(curl_exc)
+                    if reason:
+                        return {"url": url, **self._offline(reason)}
                     return {
                         "url": url,
                         "error": f"Failed to fetch page (httpx: {exc}; curl: {curl_exc})",
                     }
             else:
+                reason = network_failure(exc)
+                if reason:
+                    return {"url": url, **self._offline(reason)}
                 return {"url": url, "error": f"Failed to fetch page: {exc}"}
 
         ok_final, reason_final = _is_safe_public_url(final_url)
@@ -996,7 +1047,7 @@ class WebToolbox:
                 )
             else:
                 try:
-                    with httpx.Client(
+                    with internet_client(
                         timeout=httpx.Timeout(120.0, connect=15.0),
                         follow_redirects=True,
                         headers=headers,
@@ -1167,3 +1218,149 @@ class WebToolbox:
                 "cwd": str(work_dir),
                 "error": f"Failed to execute command: {exc}",
             }
+
+
+# ----------------------------------------------------------------------------- weather (Open-Meteo, no API key)
+US_STATES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California", "CO": "Colorado",
+    "CT": "Connecticut", "DE": "Delaware", "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho",
+    "IL": "Illinois", "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota",
+    "MS": "Mississippi", "MO": "Missouri", "MT": "Montana", "NE": "Nebraska", "NV": "Nevada",
+    "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico", "NY": "New York", "NC": "North Carolina",
+    "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania",
+    "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas",
+    "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington", "WV": "West Virginia",
+    "WI": "Wisconsin", "WY": "Wyoming", "DC": "District of Columbia",
+}
+COUNTRY_ALIASES = {"uk": "GB", "england": "GB", "scotland": "GB", "wales": "GB", "united kingdom": "GB",
+                   "great britain": "GB", "usa": "US", "us": "US", "united states": "US", "canada": "CA",
+                   "australia": "AU", "ireland": "IE", "new zealand": "NZ", "germany": "DE", "france": "FR"}
+WEATHER_CODES = {
+    0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast", 45: "fog", 48: "freezing fog",
+    51: "light drizzle", 53: "drizzle", 55: "heavy drizzle", 56: "freezing drizzle", 57: "freezing drizzle",
+    61: "light rain", 63: "rain", 65: "heavy rain", 66: "freezing rain", 67: "freezing rain",
+    71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains", 80: "rain showers", 81: "rain showers",
+    82: "violent rain showers", 85: "snow showers", 86: "heavy snow showers", 95: "thunderstorm",
+    96: "thunderstorm with hail", 99: "thunderstorm with hail",
+}
+
+
+def parse_place(location: str) -> tuple[str, str, str]:
+    """Split 'Brighton, Illinois' / 'Brighton IL' / 'Brighton, UK' into (name, region, country_code)."""
+    loc = re.sub(r"\s+", " ", (location or "").strip())
+    parts = [p.strip() for p in loc.split(",") if p.strip()]
+    if len(parts) == 1:
+        words = parts[0].split(" ")
+        # trailing state abbreviation or full state name without a comma
+        if len(words) >= 2 and words[-1].upper() in US_STATES:
+            parts = [" ".join(words[:-1]), words[-1]]
+        else:
+            for n in (2, 1):
+                tail = " ".join(words[-n:]).lower()
+                if len(words) > n and (tail in {v.lower() for v in US_STATES.values()} or tail in COUNTRY_ALIASES):
+                    parts = [" ".join(words[:-n]), " ".join(words[-n:])]
+                    break
+    name = parts[0] if parts else ""
+    region, country = "", ""
+    for qual in parts[1:]:
+        q = qual.strip().rstrip(".")
+        if q.upper() in US_STATES and len(q) == 2:
+            region, country = US_STATES[q.upper()], "US"
+        elif q.lower() in {v.lower() for v in US_STATES.values()}:
+            region, country = next(v for v in US_STATES.values() if v.lower() == q.lower()), "US"
+        elif q.lower() in COUNTRY_ALIASES:
+            country = COUNTRY_ALIASES[q.lower()]
+        elif len(q) == 2 and q.isalpha():
+            country = q.upper()
+        else:
+            region = region or q
+    return name, region, country
+
+
+def _weather(self: WebToolbox, location: str, days: int = 3, units: str = "fahrenheit") -> dict[str, Any]:
+    """Current conditions + short forecast for a named place via Open-Meteo (free, no key)."""
+    if self.offline_reason:
+        return self._offline(self.offline_reason)
+    name, region, country = parse_place(location)
+    if not name:
+        return {"error": "Give a place name, e.g. 'Brighton, Illinois'."}
+    days = max(1, min(int(days or 3), 7))
+    metric = str(units).lower().startswith(("c", "metric"))
+    try:
+        with internet_client(timeout=15.0) as client:
+            params: dict[str, Any] = {"name": name, "count": 50, "language": "en", "format": "json"}
+            if country:
+                params["countryCode"] = country
+            geo = client.get("https://geocoding-api.open-meteo.com/v1/search", params=params)
+            geo.raise_for_status()
+            cands = geo.json().get("results") or []
+            if region:
+                matched = [c for c in cands if region.lower() in
+                           " ".join(str(c.get(k, "")) for k in ("admin1", "admin2", "country")).lower()]
+            else:
+                matched = cands
+            if not matched:
+                seen = sorted({f"{c.get('name')}, {c.get('admin1') or c.get('country')}" for c in cands})[:12]
+                return {
+                    "location_query": location,
+                    "error": (f"The weather service's place list has no '{name}' in '{region or country}'. "
+                              "This is a lookup gap, not proof the place doesn't exist."),
+                    "similar_places_found": seen,
+                    "instructions_for_assistant": "Ask the user which of these they mean, or try a nearby larger town.",
+                }
+            # exact-name matches beat partial ones ('Brighton' over 'Brighton Park'), then the bigger town
+            place = max(matched, key=lambda c: (str(c.get("name", "")).lower() == name.lower(),
+                                                c.get("population") or 0))
+            fc = client.get("https://api.open-meteo.com/v1/forecast", params={
+                "latitude": place["latitude"], "longitude": place["longitude"], "timezone": "auto",
+                "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,precipitation",
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                "forecast_days": days,
+                "temperature_unit": "celsius" if metric else "fahrenheit",
+                "wind_speed_unit": "kmh" if metric else "mph",
+                "precipitation_unit": "mm" if metric else "inch",
+            })
+            fc.raise_for_status()
+            data = fc.json()
+    except Exception as exc:
+        reason = network_failure(exc)
+        if reason:
+            return self._offline(reason)
+        return {"error": f"Weather lookup failed: {exc}"}
+
+    t_unit = "°C" if metric else "°F"
+    w_unit = "km/h" if metric else "mph"
+    cur = data.get("current", {})
+    daily = data.get("daily", {})
+    forecast = [
+        {
+            "date": d,
+            "conditions": WEATHER_CODES.get(daily["weather_code"][i], str(daily["weather_code"][i])),
+            "high": f"{daily['temperature_2m_max'][i]}{t_unit}",
+            "low": f"{daily['temperature_2m_min'][i]}{t_unit}",
+            "precip_chance": f"{daily['precipitation_probability_max'][i]}%",
+        }
+        for i, d in enumerate(daily.get("time", []))
+    ]
+    label = ", ".join(x for x in (place.get("name"), place.get("admin2") and f"{place['admin2']} County"
+                                  if place.get("country_code") == "US" else place.get("admin2"),
+                                  place.get("admin1"), place.get("country")) if x)
+    return {
+        "place": label,
+        "coordinates": f"{place['latitude']}, {place['longitude']}",
+        "other_matches": len(matched) - 1,
+        "observed_at": cur.get("time"),
+        "current": {
+            "conditions": WEATHER_CODES.get(cur.get("weather_code"), str(cur.get("weather_code"))),
+            "temperature": f"{cur.get('temperature_2m')}{t_unit}",
+            "feels_like": f"{cur.get('apparent_temperature')}{t_unit}",
+            "humidity": f"{cur.get('relative_humidity_2m')}%",
+            "wind": f"{cur.get('wind_speed_10m')} {w_unit}",
+        },
+        "forecast": forecast,
+        "source": "https://open-meteo.com/",
+    }
+
+
+WebToolbox.get_weather = _weather  # type: ignore[attr-defined]

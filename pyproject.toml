@@ -13,6 +13,7 @@ dependencies = [
     "pypdf>=7.2.0",
     "pillow>=13.0.0",
     "prompt-toolkit>=3.0.53",
+    "truststore>=0.10.5",
 ]
 
 [project.scripts]

@@ -28,6 +28,11 @@ outgoing:
   max_request_timeout: 10.0
   pool_connections: 100
   pool_maxsize: 20
+  # Corporate network: SearXNG runs in Docker, so it needs the proxy too. Use the host's proxy
+  # helper (e.g. px on port 3128) via host.docker.internal, or your company proxy directly.
+  # proxies:
+  #   all://:
+  #     - http://host.docker.internal:3128
 
 engines:
   - name: google

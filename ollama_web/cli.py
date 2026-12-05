@@ -32,6 +32,7 @@ from .extras import (
     tail_job_log,
 )
 from .memory import MemoryStore, SessionStore
+from . import net
 from .router import ModelRouter, RouteDecision
 from .search import (
     DEFAULT_ALWAYS_PROMPT_SUBSTRINGS,
@@ -100,6 +101,8 @@ ALL_SLASH_COMMANDS = [
     "/kill",
     "/jobs",
     "/gpu",
+    "/net",
+    "/weather",
     "/cpu",
     "/unload",
     "/claude",
@@ -550,6 +553,25 @@ def _build_prompt_session(agent: OllamaWebAgent) -> Any | None:
         )
     except Exception:
         return None
+
+
+def _print_net(console: Console, agent: OllamaWebAgent) -> None:
+    """Explain how this agent reaches the internet and test it."""
+    for line in net.describe():
+        console.print(line)
+    ok_sx, msg_sx = agent.toolbox.check_searxng()
+    console.print(f"SearXNG: {'[green]OK[/green]' if ok_sx else '[yellow]unavailable[/yellow]'} - {msg_sx}")
+    console.print(f"DuckDuckGo fallback: {'on' if agent.toolbox.allow_ddg_fallback else 'off (--strict-searxng)'}")
+    console.print("[dim]Testing direct internet access from this process...[/dim]")
+    results = net.probe()
+    for url, ok, detail in results:
+        console.print(f"  {'[green]OK  [/green]' if ok else '[red]FAIL[/red]'} {url}  [dim]{detail}[/dim]")
+    if not any(ok for _, ok, _ in results):
+        console.print(
+            "[yellow]This agent can't reach the internet.[/yellow] If browsers and Antigravity work on this "
+            "network, they go through a proxy: set OLLAMA_WEB_PROXY (README: 'Corporate networks'). "
+            "Check with IT before pointing tools at the proxy."
+        )
 
 
 def _print_gpu(console: Console, agent: OllamaWebAgent) -> None:
@@ -1309,6 +1331,8 @@ def _repl(
                     "  /allow [prefix]          View/add pre-approved commands (/allow --remove <prefix>)\n"
                     "  /actions                 Toggle file writes, downloads & command execution on/off\n"
                     "  /gpu                     Show GPU VRAM usage & loaded Ollama models\n"
+                    "  /net                     Diagnose internet access (proxy, TLS, reachability, SearXNG)\n"
+                    "  /weather <place>         Quick forecast, e.g. /weather Brighton, IL\n"
                     "  /cpu                     Toggle CPU-only mode (0 MiB VRAM so GPU jobs like Qwen3-TTS run full speed)\n"
                     "  /unload                  Evict Ollama models from GPU VRAM immediately\n"
                     "  /mode [plan|ask|accept-edits|auto]  Show or switch permission mode\n"
@@ -1546,6 +1570,24 @@ def _repl(
                 continue
             elif cmd == "/gpu":
                 _print_gpu(console, agent)
+                continue
+            elif cmd == "/net":
+                _print_net(console, agent)
+                continue
+            elif cmd == "/weather":
+                agent.toolbox.reset_turn()
+                res = agent.toolbox.get_weather(arg)
+                if res.get("error"):
+                    console.print(f"[red]{res['error']}[/red]")
+                    if res.get("similar_places_found"):
+                        console.print("[dim]Found: " + "; ".join(res["similar_places_found"]) + "[/dim]")
+                else:
+                    cur = res["current"]
+                    console.print(f"[bold]{res['place']}[/bold] - {cur['conditions']}, {cur['temperature']} "
+                                  f"(feels {cur['feels_like']}), wind {cur['wind']}, humidity {cur['humidity']}")
+                    for d in res["forecast"]:
+                        console.print(f"  {d['date']}: {d['conditions']}, {d['low']} to {d['high']}, "
+                                      f"{d['precip_chance']} chance of precipitation")
                 continue
             elif cmd == "/cpu":
                 agent.set_cpu_only(not agent.cpu_only)

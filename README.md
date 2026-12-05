@@ -116,10 +116,42 @@ ollama-web --status
 - `/allow [prefix]` / `/allow --remove <prefix>` — manage pre-approved commands ([approved_commands.json](file:///D:/Sandbox/OllamaWebAgent/approved_commands.json))
 - `/actions` — toggle file writes, downloads, and shell commands on/off
 - `/gpu` / `/cpu` / `/unload` / `/jobs` / `/tail` / `/kill` — check GPU VRAM, toggle CPU-only mode (`num_gpu=0`, 0 MiB VRAM), evict Ollama VRAM on demand, and monitor/stop background GPU/render jobs
+- `/net` — diagnose internet access (proxy, certificates, reachability, SearXNG); `/weather <place>` — quick forecast
 - `/stats` (alias `/tokens`) — show per-turn & cumulative session token usage and `tok/s`
 - `/think` — toggle model reasoning mode on/off
 - `/search <query>` / `/fetch <url>` / `/download <url> [dest]` / `/sources` — direct web tools
 - `/status` / `/clear` / `/exit`
+
+## Corporate networks (proxy / firewall)
+
+Browsers and Electron apps such as Antigravity reach the internet at work because they use the Windows
+system proxy, its auto-config (PAC) script, your Windows login for proxy authentication, and the Windows
+certificate store. Plain Python does none of that, so without setup every lookup times out.
+
+**Ask IT before routing this tool through the company proxy.** Automated traffic from an unfamiliar
+program (especially retries against blocked sites) can trip security monitoring.
+
+1. Run `/net`. It shows which proxy and certificate store the agent uses, whether Windows uses a PAC script,
+   and whether a few public sites are reachable.
+2. Point the agent at the proxy, in priority order:
+   - `OLLAMA_WEB_PROXY=http://proxy.company.com:8080` (use `direct` to force no proxy), or
+   - the usual `HTTPS_PROXY` / `HTTP_PROXY`, or
+   - nothing: a static proxy set in Windows Internet Options is picked up automatically.
+3. If the proxy needs your Windows login (NTLM/Kerberos) or Windows only has a PAC script, run
+   [px](https://github.com/genotrance/px) (`pip install px-proxy`, then `px --gateway`). It handles
+   both, then set `OLLAMA_WEB_PROXY=http://127.0.0.1:3128`.
+4. HTTPS inspection: the agent trusts the Windows certificate store (via `truststore`), which includes
+   the company root CA. To use a specific PEM file instead, set `OLLAMA_WEB_CA_BUNDLE`.
+5. SearXNG runs in Docker and needs the proxy too. Uncomment `outgoing.proxies` in
+   `searxng/settings.yml` (see `settings.example.yml`). If you don't, leave `--strict-searxng` off so
+   search falls back to DuckDuckGo through the agent's own proxy settings.
+
+Local traffic (Ollama, SearXNG on 127.0.0.1) never goes through the proxy.
+
+When the internet can't be reached, the first failure stops all web tools for the rest of that turn.
+The agent then tells you it couldn't connect and why, instead of retrying or guessing. Weather questions
+use the built-in `get_weather` tool (Open-Meteo, no key; also `/weather Brighton, IL`), which matches
+the state so the right Brighton is found.
 
 ## Managing SearXNG
 

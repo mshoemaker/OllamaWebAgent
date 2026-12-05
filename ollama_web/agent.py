@@ -14,6 +14,7 @@ import httpx
 
 from .consultants import consult_antigravity, consult_claude
 from .memory import MemoryStore
+from .net import local_client
 from .search import WebToolbox, is_gpu_heavy_command
 from .agentic import (
     EDIT_TOOLS,
@@ -101,6 +102,27 @@ READ_ONLY_TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": (
+                "Current weather and a short daily forecast for a named place (Open-Meteo, no key). "
+                "Use this for ANY weather question instead of web_search. Include the state or country, "
+                "e.g. 'Brighton, Illinois', 'Springfield, MO', 'Brighton, UK'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {"type": "string", "description": "Place name with state/country."},
+                    "days": {"type": "integer", "description": "Forecast days, 1-7 (default 3)."},
+                    "units": {"type": "string", "enum": ["fahrenheit", "celsius"],
+                              "description": "Default fahrenheit."},
+                },
+                "required": ["location"],
             },
         },
     },
@@ -680,7 +702,13 @@ def build_system_prompt(
         "4. Never repeat the exact same search query or fetch the exact same URL twice.\n"
         "5. Cite web claims using markdown links like [Source Title](https://...) and end with a "
         "brief **Sources** list of URLs actually used. Never invent URLs or facts not in tool results.\n"
-        "6. Be concise, well-structured, and direct."
+        "6. Be concise, well-structured, and direct.\n"
+        "6a. For weather questions call `get_weather` with the place and its state/country.\n"
+        "6b. If a tool reports NETWORK UNREACHABLE, stop using web tools for this turn and tell the user you "
+        "could not reach the internet from this computer, quoting the reason. Do not guess an answer from memory.\n"
+        "6c. Finding nothing is not evidence that something does not exist. Never tell the user a place, person, "
+        "product, or thing doesn't exist or that they must have the name wrong unless a source explicitly says "
+        "so; say you couldn't find or verify it and offer what you did find."
         f"{action_rules}"
         f"{skills_block}"
         f"{todo_block}"
@@ -858,7 +886,7 @@ class OllamaWebAgent:
 
     def check_ollama(self) -> tuple[bool, str]:
         try:
-            with httpx.Client(timeout=4.0) as client:
+            with local_client(timeout=4.0) as client:
                 resp = client.get(f"{self.ollama_url}/api/version")
                 resp.raise_for_status()
                 ver = resp.json().get("version", "unknown")
@@ -869,7 +897,7 @@ class OllamaWebAgent:
     def loaded_models(self) -> list[dict[str, Any]]:
         """Return currently VRAM/RAM-loaded Ollama models from /api/ps."""
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with local_client(timeout=5.0) as client:
                 resp = client.get(f"{self.ollama_url}/api/ps")
                 if resp.status_code == 200:
                     return resp.json().get("models", []) or []
@@ -885,7 +913,7 @@ class OllamaWebAgent:
         if not targets:
             targets = [self.model]
 
-        with httpx.Client(timeout=15.0) as client:
+        with local_client(timeout=15.0) as client:
             for name in targets:
                 if not name:
                     continue
@@ -902,7 +930,7 @@ class OllamaWebAgent:
 
     def list_models(self) -> list[dict[str, Any]]:
         """List installed Ollama models with capability flags."""
-        with httpx.Client(timeout=10.0) as client:
+        with local_client(timeout=10.0) as client:
             resp = client.get(f"{self.ollama_url}/api/tags")
             resp.raise_for_status()
             models = resp.json().get("models", [])
@@ -936,7 +964,7 @@ class OllamaWebAgent:
     def model_capabilities(self, model_name: str | None = None) -> list[str]:
         target = model_name or self.model
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with local_client(timeout=5.0) as client:
                 resp = client.post(
                     f"{self.ollama_url}/api/show",
                     json={"name": target},
@@ -991,7 +1019,7 @@ class OllamaWebAgent:
         eval_tokens = 0
         eval_seconds = 0.0
 
-        with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
+        with local_client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
             with client.stream(
                 "POST", f"{self.ollama_url}/api/chat", json=payload
             ) as resp:
@@ -1394,6 +1422,19 @@ class OllamaWebAgent:
                 return res, f"error: {res['error']}"
             return res, f"{res.get('result_count', 0)} news results via {backend}"
 
+        if name == "get_weather":
+            res = self.toolbox.get_weather(
+                location=str(args.get("location", "")),
+                days=int(args.get("days", 3) or 3),
+                units=str(args.get("units", "fahrenheit") or "fahrenheit"),
+            )
+            if res.get("error"):
+                return res, f"error: {res['error']}"
+            sources_by_url["https://open-meteo.com/"] = {
+                "title": f"Open-Meteo forecast for {res.get('place')}", "url": "https://open-meteo.com/",
+                "action": "fetched"}
+            return res, f"weather for {res.get('place')}"
+
         if name == "fetch_webpage":
             url = str(args.get("url", ""))
             max_chars = int(args.get("max_chars", 10000) or 10000)
@@ -1477,6 +1518,8 @@ class OllamaWebAgent:
         t0 = time.perf_counter()
         self._maybe_auto_compact()
         self.guard.reset()
+        if hasattr(self.toolbox, "reset_turn"):
+            self.toolbox.reset_turn()
         self.last_turn_failures = 0
         self.last_turn_struggled = False
         self.messages[0] = {"role": "system", "content": self._system_prompt()}
