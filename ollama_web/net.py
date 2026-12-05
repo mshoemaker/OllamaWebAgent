@@ -7,9 +7,9 @@ neither, so on a corporate network every request fails - usually as a timeout or
 This module gives every *internet* request the same footing:
 
 * Proxy, in priority order: OLLAMA_WEB_PROXY, HTTPS_PROXY / HTTP_PROXY, then the static Windows
-  system proxy (Internet Options). PAC scripts and NTLM/Kerberos proxy logins are not handled
-  here: run a local helper such as `px` (https://github.com/genotrance/px) and point
-  OLLAMA_WEB_PROXY at it (e.g. http://127.0.0.1:3128).
+  system proxy (Internet Options). Proxies that need a Windows login (NTLM/Kerberos) are handled by
+  the system-curl SSPI fallback in search.py. PAC scripts are not read: set OLLAMA_WEB_PROXY, or run
+  `px` (https://github.com/genotrance/px) and point OLLAMA_WEB_PROXY at it.
 * TLS: the Windows certificate store via `truststore` (picks up the company root CA that the
   firewall re-signs traffic with), or a PEM file in OLLAMA_WEB_CA_BUNDLE.
 

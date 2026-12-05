@@ -137,9 +137,12 @@ program (especially retries against blocked sites) can trip security monitoring.
    - `OLLAMA_WEB_PROXY=http://proxy.company.com:8080` (use `direct` to force no proxy), or
    - the usual `HTTPS_PROXY` / `HTTP_PROXY`, or
    - nothing: a static proxy set in Windows Internet Options is picked up automatically.
-3. If the proxy needs your Windows login (NTLM/Kerberos) or Windows only has a PAC script, run
-   [px](https://github.com/genotrance/px) (`pip install px-proxy`, then `px --gateway`). It handles
-   both, then set `OLLAMA_WEB_PROXY=http://127.0.0.1:3128`.
+3. If the proxy needs your Windows login (NTLM/Kerberos, HTTP 407), nothing more is needed. Once a
+   proxy is configured, the agent falls back to Windows' built-in `curl.exe`, which signs in with your
+   Windows account (SSPI), for searches (Bing/Google News RSS), page fetches and downloads. If Windows
+   only has an auto-config (PAC) script and no proxy address, find the address (ask IT, or read it from
+   the PAC file) and set `OLLAMA_WEB_PROXY`. You can also run
+   [px](https://github.com/genotrance/px) and set `OLLAMA_WEB_PROXY=http://127.0.0.1:3128`.
 4. HTTPS inspection: the agent trusts the Windows certificate store (via `truststore`), which includes
    the company root CA. To use a specific PEM file instead, set `OLLAMA_WEB_CA_BUNDLE`.
 5. SearXNG runs in Docker and needs the proxy too. Uncomment `outgoing.proxies` in
