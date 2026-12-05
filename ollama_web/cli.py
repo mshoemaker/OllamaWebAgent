@@ -85,6 +85,8 @@ HISTORY_FILE = Path(
 ALL_SLASH_COMMANDS = [
     "/help",
     "/router",
+    "/uncensored",
+    "/unc",
     "/mode",
     "/todo",
     "/go",
@@ -939,6 +941,42 @@ def _route_after_turn(console: Console, agent: OllamaWebAgent, interactive: bool
     _apply_route(console, agent, router, d, interactive, after_turn=True)
 
 
+def _refusal_fallback(console: Console, agent: OllamaWebAgent, answer: str, interactive: bool) -> bool:
+    """After a turn: if the model refused, switch to an uncensored model (auto, or after asking).
+    Returns True when the caller should roll the turn back and re-run it on the new model."""
+    router: ModelRouter | None = getattr(agent, "router", None)
+    if router is None:
+        return False
+    d = router.on_refusal(answer)
+    if d.action == "stay":
+        if d.reason and interactive:
+            console.print(f"[dim yellow]{d.reason}. Install one with: ollama pull huihui_ai/qwen3-abliterated:8b[/dim yellow]")
+        return False
+    if d.action == "suggest":
+        if not interactive or not sys.stdin.isatty():
+            return False
+        try:
+            ans = console.input(f"[bold yellow]{d.reason}. Retry on {d.target}? "
+                                "[y]es / [N]o / [a]lways retry refusals: [/bold yellow]")
+        except (KeyboardInterrupt, EOFError):
+            ans = "n"
+        if not router.record_answer(d, ans):
+            return False
+    old = agent.model
+    if not agent.rollback_last_turn():
+        if interactive:
+            console.print("[dim yellow]Refusal detected, but the turn was compacted away - re-ask to retry.[/dim yellow]")
+        return False
+    agent.set_model(d.target)
+    router.note_fallback()
+    msg = f"Refusal detected - retrying on {d.target} (was {old}). /uncensored off returns to normal routing."
+    if interactive:
+        console.print(f"[dim cyan]{msg}[/dim cyan]")
+    else:
+        print(msg, file=sys.stderr)
+    return True
+
+
 def _run_turn(
     console: Console,
     agent: OllamaWebAgent,
@@ -948,6 +986,7 @@ def _run_turn(
     as_json: bool = False,
     show_thinking: bool = False,
     auto_yes: bool = False,
+    _retried: bool = False,
 ) -> int:
     if plain or as_json:
         approval_cb = _make_approval_handler(
@@ -966,6 +1005,10 @@ def _run_turn(
             else:
                 print(f"Error: {exc}", file=sys.stderr)
             return 1
+
+        if not _retried and _refusal_fallback(console, agent, res.answer, interactive=False):
+            return _run_turn(console, agent, prompt, images=images, plain=plain, as_json=as_json,
+                             show_thinking=show_thinking, auto_yes=auto_yes, _retried=True)
 
         if as_json:
             print(
@@ -1106,6 +1149,9 @@ def _run_turn(
         f"\n[dim]Model: {res.model} | Steps: {len(res.tool_events)} | "
         f"Tokens: {tok_turn} | Session: {tok_sess} | {ctx_badge} | Time: {res.elapsed_s}s[/dim]\n"
     )
+    if not _retried and _refusal_fallback(console, agent, res.answer, interactive=True):
+        return _run_turn(console, agent, prompt, images=images, show_thinking=show_thinking,
+                         auto_yes=auto_yes, _retried=True)
     return 0
 
 
@@ -1216,6 +1262,7 @@ def _repl(
         if not prompt:
             continue
 
+        skip_route_once = False
         if prompt.startswith("/"):
             parts = prompt.split(maxsplit=1)
             cmd = parts[0].lower()
@@ -1267,6 +1314,8 @@ def _repl(
                     "  /mode [plan|ask|accept-edits|auto]  Show or switch permission mode\n"
                     "  /todo                    Show the agent's current task list\n"
                     "  /router [auto|suggest|off]  Show or set automatic model routing (/model auto resumes it)\n"
+                    "  /uncensored [on|off|retry|auto|ask|never]  Uncensored model: pin it, retry the last\n"
+                    "                           prompt on it, or set what happens when a model refuses (alias /unc)\n"
                     "  /jobs                    List recent background jobs & their log files\n"
                     "  /tail [job#|PID] [lines] Show latest output lines of a background job log\n"
                     "  /kill <PID>              Stop a running background job process tree\n"
@@ -1535,6 +1584,57 @@ def _repl(
                     agent.router.pinned = False
                 console.print(agent.router.status())
                 continue
+            elif cmd in ("/uncensored", "/unc"):
+                r = agent.router
+                sub = arg.strip().lower()
+                target = r.uncensored_model()
+                if sub in ("auto", "ask", "off", "never"):
+                    r.refusal_mode = "off" if sub == "never" else sub
+                    console.print(f"[green]Refusal fallback: {r.refusal_mode}[/green] "
+                                  "(auto = retry refusals on the uncensored model, ask = ask first, off = never)")
+                    continue
+                if sub in ("on", "retry") and not target:
+                    console.print("[yellow]No uncensored model installed. Try: ollama pull huihui_ai/qwen3-abliterated:8b "
+                                  "(or edit the \"uncensored\" list in routing.json).[/yellow]")
+                    continue
+                if sub == "on":
+                    agent.set_model(target)
+                    r.pinned = True
+                    console.print(f"[green]Uncensored mode on: {target} (pinned).[/green] /uncensored off to leave.")
+                    continue
+                if sub == "off":
+                    # "/uncensored off" leaves uncensored mode; "/uncensored never" disables the fallback
+                    r.pinned = False
+                    r.uncensored_until_turn = 0
+                    if r.is_uncensored() and r.default_model in r.installed():
+                        agent.set_model(r.default_model)
+                    console.print(f"[green]Uncensored mode off - back on {agent.model}, auto-routing resumed.[/green] "
+                                  "(/uncensored never disables the automatic refusal fallback.)")
+                    continue
+                if sub == "retry":
+                    last = getattr(agent, "_turn_user_msg", None)
+                    if not last or not agent.rollback_last_turn():
+                        console.print("[yellow]Nothing to retry (no previous turn in this session, or it was compacted).[/yellow]")
+                        continue
+                    old = agent.model
+                    agent.set_model(target)
+                    r.note_fallback()
+                    console.print(f"[dim cyan]Retrying the last prompt on {target} (was {old})...[/dim cyan]")
+                    prompt = str(last.get("content") or "")
+                    for b64 in last.get("images") or []:
+                        pending_images.append((b64, "retried image"))
+                    skip_route_once = True
+                    # fall through to run the turn
+                else:
+                    state = "on (pinned)" if r.pinned and r.is_uncensored() else "off"
+                    console.print(
+                        f"Uncensored mode: [bold]{state}[/bold] | refusal fallback: [bold]{r.refusal_mode}[/bold] | "
+                        f"model: [bold]{target or '(none installed)'}[/bold]\n"
+                        "  /uncensored on|off        pin / unpin the uncensored model\n"
+                        "  /uncensored retry         re-run your last prompt on it\n"
+                        "  /uncensored auto|ask|never  what to do when a model refuses"
+                    )
+                    continue
             elif cmd == "/todo":
                 console.print(agent.todos.render() or "[dim]No task list yet.[/dim]")
                 continue
@@ -1826,7 +1926,8 @@ def _repl(
         turn_images = [b64 for b64, _ in pending_images] if pending_images else None
         pending_images.clear()
 
-        _route_before_turn(console, agent, prompt, bool(turn_images), interactive=True)
+        if not skip_route_once:
+            _route_before_turn(console, agent, prompt, bool(turn_images), interactive=True)
         rc = _run_turn(
             console,
             agent,
@@ -1834,6 +1935,7 @@ def _repl(
             images=turn_images,
             show_thinking=show_thinking,
             auto_yes=auto_yes,
+            _retried=skip_route_once,
         )
         _route_after_turn(console, agent, interactive=True)
         if rc == 0:
@@ -1933,6 +2035,11 @@ def main(argv: list[str] | None = None) -> int:
         "Passing -m pins that model.",
     )
     parser.add_argument(
+        "--uncensored",
+        action="store_true",
+        help="Start on the uncensored (abliterated) model from routing.json and pin it.",
+    )
+    parser.add_argument(
         "--mode",
         choices=["plan", "ask", "accept-edits", "auto"],
         default=os.environ.get("OLLAMA_WEB_MODE", "ask"),
@@ -2006,6 +2113,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     agent.on_notice = lambda text: console.print(f"[dim cyan]{text}[/dim cyan]")
     agent.router = ModelRouter(agent, default_model=selected_model, pinned=args.model is not None, mode=args.router)
+    if args.uncensored:
+        unc = agent.router.uncensored_model()
+        if unc:
+            agent.set_model(unc)
+            agent.router.pinned = True
+        else:
+            console.print("[yellow]--uncensored: no uncensored model installed "
+                          "(ollama pull huihui_ai/qwen3-abliterated:8b).[/yellow]")
 
     if args.status:
         _print_status(console, agent)

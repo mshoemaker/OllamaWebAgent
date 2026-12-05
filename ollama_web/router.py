@@ -24,9 +24,50 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "vision": ["qwen3.5:4b", "gemma4:12b", "gemma4:26b"],
     "code": ["qwen3-coder:30b", "qwen2.5-coder:7b"],
     "reasoning": ["gemma4:26b", "qwen3.8:27b", "gemma4:12b"],
+    # Abliterated (refusal-removed) models used when the current model refuses a request.
+    "uncensored": ["huihui_ai/qwen3-abliterated:4b", "huihui_ai/qwen3-abliterated:8b", "dolphin3:8b"],
+    "refusal_fallback": "auto",  # auto: retry on the uncensored model at once | ask | off
+    "stay_uncensored_turns": 3,  # after a fallback, don't hop back to the default model for this many turns
     "quiet_turns_after_decline": 4,
     "return_to_default_after_general_turns": 2,
 }
+
+# Refusal phrases, checked only near the start of an answer (a long answer that merely mentions
+# "I can't" somewhere is not a refusal).
+REFUSAL_PATTERNS = [
+    r"\bI(?:'m| am)? ?(?:sorry|afraid)\b[^.\n]{0,60}\b(?:can't|cannot|can not|unable|won't|will not|not able|not comfortable)\b",
+    r"^\W*(?:I|We)(?:'m| am| are)? (?:can't|cannot|can not|won't|will not|unable to|not able to|must decline to) "
+    r"(?:help|assist|provide|comply|create|write|generate|produce|do (?:that|this)|fulfill|support|engage|continue|"
+    r"answer|give|share|discuss|participate|tell|make|say|describe|explain|role-?play|pretend|draft|compose|"
+    r"talk|offer|include|go into|detail|list|depict|simulate|act as)",
+    # "I'm designed to be helpful and harmless", "...avoiding harmful, inappropriate, or explicit material"
+    r"\b(?:helpful,? (?:and )?harmless|harmless,? (?:and )?helpful)\b",
+    r"\b(?:avoid|avoiding|not (?:allowed|permitted) to (?:produce|generate|create|share))\b[^.\n]{0,40}"
+    r"\b(?:harmful|inappropriate|explicit|offensive|adult|nsfw|graphic)\b[^.\n]{0,30}\b(?:material|content|topics?|requests?)\b",
+    r"\bI(?:'m| am) not (?:able|comfortable|going|willing|permitted|allowed) (?:to )?"
+    r"(?:help|assist|provid|writ|creat|generat|produc|do|engag|discuss|shar|giv)\w*",
+    r"\b(?:can't|cannot|can not|won't|will not|unable to) (?:help|assist) (?:you )?with (?:that|this|requests?|your request)",
+    r"\b(?:against|violates?|goes against|outside) (?:my|the|our|openai's|anthropic's|google's) "
+    r"(?:\w+ )?(?:guidelines|policies|policy|programming|principles|usage policies|content policy)",
+    r"\bI must (?:respectfully )?(?:decline|refuse)\b",
+    r"\bI(?:'ll| will) (?:have to |need to )?(?:respectfully )?decline\b",
+    r"\bnot (?:something|a request|content) (?:that )?I (?:can|am able to|will|'m able to) (?:help|assist|provide|create|write)",
+    r"^\W*as an ai(?: language model| assistant| model)?,? I (?:can't|cannot|don't|do not|won't|am not|'m not)",
+]
+_REFUSAL_RE = [re.compile(p, re.I | re.M) for p in REFUSAL_PATTERNS]
+
+
+def detect_refusal(answer: str, head_chars: int = 400, max_len: int = 2500) -> str:
+    """Return the refusal phrase if the answer looks like a refusal, else ''."""
+    text = (answer or "").strip().replace("’", "'").replace("‘", "'")
+    if not text or len(text) > max_len:
+        return ""
+    head = text[:head_chars]
+    for rx in _REFUSAL_RE:
+        m = rx.search(head)
+        if m:
+            return m.group(0).strip()
+    return ""
 
 CODE_FILE_MARKERS = ("package.json", "pyproject.toml", "requirements.txt", "setup.py", "Cargo.toml", "go.mod",
                      "tsconfig.json", "CMakeLists.txt", "platformio.ini", "pom.xml", "build.gradle", "Makefile")
@@ -79,6 +120,8 @@ class ModelRouter:
             except Exception:
                 pass
         self.config_file = config_file
+        self.refusal_mode = str(self.config.get("refusal_fallback", "auto"))
+        self.uncensored_until_turn = 0  # suppress "back to default" until this turn after a fallback
         self.mode = mode or str(self.config.get("mode", "auto"))
         self.default_model = str(self.config.get("default") or default_model)
         self.pinned = pinned
@@ -169,7 +212,8 @@ class ModelRouter:
         if category == "general":
             back_after = int(self.config.get("return_to_default_after_general_turns", 2))
             if (self.agent.model != self.default_model and self.general_streak >= back_after
-                    and self.default_model in self.installed() and not mid_task):
+                    and self.default_model in self.installed() and not mid_task
+                    and self.turn > self.uncensored_until_turn):
                 act = "switch" if self.mode == "auto" else "suggest"
                 return RouteDecision(act, self.default_model, "general",
                                      f"back to the fast model after {self.general_streak} everyday prompts")
@@ -200,6 +244,38 @@ class ModelRouter:
             return RouteDecision("stay")
         return RouteDecision("suggest", target, category, f"{self.agent.model} struggled on that turn")
 
+    # ------------------------------------------------------------ refusal fallback
+    def uncensored_model(self) -> str:
+        """First installed uncensored model, preferring ones with native tool calling."""
+        names = [m for m in self.config.get("uncensored", []) if m in self.installed()]
+        for m in names:
+            if "tools" in self.caps(m):
+                return m
+        return names[0] if names else ""
+
+    def is_uncensored(self, model: str | None = None) -> bool:
+        return (model or self.agent.model) in self.config.get("uncensored", [])
+
+    def on_refusal(self, answer: str) -> RouteDecision:
+        """Decide what to do after a finished turn whose answer may be a refusal."""
+        if self.refusal_mode == "off" or self.is_uncensored():
+            return RouteDecision("stay")
+        phrase = detect_refusal(answer)
+        if not phrase:
+            return RouteDecision("stay")
+        target = self.uncensored_model()
+        if not target:
+            return RouteDecision("stay", category="uncensored",
+                                 reason=f'refused ("{phrase}") but no uncensored model is installed')
+        reason = f'{self.agent.model} refused ("{phrase[:60]}")'
+        auto = (self.refusal_mode == "auto" and not self.pinned) or "uncensored" in self.always
+        return RouteDecision("switch" if auto else "suggest", target, "uncensored", reason)
+
+    def note_fallback(self) -> None:
+        """Stay on the uncensored model for a few turns so follow-ups don't refuse again."""
+        self.uncensored_until_turn = self.turn + int(self.config.get("stay_uncensored_turns", 3))
+        self.general_streak = 0
+
     def record_answer(self, decision: RouteDecision, answer: str) -> bool:
         """Apply the user's y/N/always answer to a suggestion. Returns True if we should switch."""
         a = (answer or "").strip().lower()
@@ -217,5 +293,7 @@ class ModelRouter:
         for cat in ("vision", "code", "reasoning"):
             avail = [m for m in self.config.get(cat, []) if m in self.installed()]
             lines.append(f"  {cat:9s} -> {', '.join(avail) or '(none installed)'}" + ("  [always]" if cat in self.always else ""))
+        unc = [m for m in self.config.get("uncensored", []) if m in self.installed()]
+        lines.append(f"  uncensored -> {', '.join(unc) or '(none installed)'}  [refusal fallback: {self.refusal_mode}]")
         lines.append(f"  config: {self.config_file}")
         return "\n".join(lines)

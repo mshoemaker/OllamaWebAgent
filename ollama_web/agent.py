@@ -1097,6 +1097,18 @@ class OllamaWebAgent:
         self.last_prompt_tokens = 0
         return caps
 
+    def rollback_last_turn(self) -> bool:
+        """Drop the last turn (its user message and everything after it), e.g. to retry a refusal on another
+        model without the refusal sitting in history. Returns False if the turn can't be found (auto-compacted)."""
+        target = getattr(self, "_turn_user_msg", None)
+        for i in range(len(self.messages) - 1, 0, -1):
+            if self.messages[i] is target:
+                del self.messages[i:]
+                self._turn_user_msg = None
+                self.last_prompt_tokens = 0
+                return True
+        return False
+
     def _installed_model_names(self) -> list[str]:
         try:
             return [str(m.get("name") or m.get("model")) for m in self.list_models()]
@@ -1476,6 +1488,7 @@ class OllamaWebAgent:
         if images:
             user_msg["images"] = list(images)
         self.messages.append(user_msg)
+        self._turn_user_msg = user_msg
 
         seen_calls: set[str] = set()
         sources_by_url: dict[str, dict[str, str]] = {}

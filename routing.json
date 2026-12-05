@@ -5,6 +5,9 @@
   "vision": ["qwen3.5:4b", "gemma4:12b", "gemma4:26b"],
   "code": ["qwen3-coder:30b", "qwen2.5-coder:7b"],
   "reasoning": ["gemma4:26b", "qwen3.8:27b", "gemma4:12b"],
+  "uncensored": ["huihui_ai/qwen3-abliterated:4b", "huihui_ai/qwen3-abliterated:8b", "dolphin3:8b"],
+  "refusal_fallback": "auto",
+  "stay_uncensored_turns": 3,
   "quiet_turns_after_decline": 4,
   "return_to_default_after_general_turns": 2
 }

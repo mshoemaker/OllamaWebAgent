@@ -39,6 +39,18 @@ Before each prompt the agent picks the most suitable installed model with fast k
 | Two everyday prompts in a row on a big model | switches back to the fast default model |
 | The model struggled (loop guard or 3+ failed tool calls) | offers to load a bigger model for the next try |
 
+### Refusal fallback (uncensored model)
+
+If the model answers with a refusal ("I can't help with that", "against my guidelines", "helpful and harmless"...), the agent drops that turn from history and **re-runs your prompt on an abliterated (refusal-removed) model**, then stays on it for a few turns so follow-ups don't refuse again. Configure in `routing.json`:
+
+| Key | Meaning |
+|---|---|
+| `uncensored` | preference list (default `huihui_ai/qwen3-abliterated:4b` - fully on a 6 GB GPU at ~27 tok/s - then the `:8b`, ~6 tok/s at 32k context) |
+| `refusal_fallback` | `auto` (retry at once), `ask`, or `off` |
+| `stay_uncensored_turns` | turns to stay before routing may return to the default model |
+
+Commands: `/uncensored` (alias `/unc`) shows status; `/uncensored on|off` pins/unpins the uncensored model; `/uncensored retry` re-runs your last prompt on it; `/uncensored auto|ask|never` sets the fallback. Start pinned with `ollama-web --uncensored`. A model you pinned with `-m`/`/model` is never swapped silently - you're asked first.
+
 It never switches in the middle of a task (an open task list turns a switch into a question). `-m <model>` or `/model <name>` pins a model and pauses routing; `/model auto` resumes; `/router auto|suggest|off` changes the behaviour; `/router` shows what's installed per category. In `--plain/--json` one-shots only automatic switches happen (no prompts).
 
 Tests: `.venv\Scripts\python.exe tests\test_agentic.py` and `tests\test_router.py`
