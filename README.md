@@ -156,6 +156,10 @@ The agent then tells you it couldn't connect and why, instead of retrying or gue
 use the built-in `get_weather` tool (Open-Meteo, no key; also `/weather Brighton, IL`), which matches
 the state so the right Brighton is found.
 
+## Limiting CPU threads
+
+On a machine without a usable GPU, Ollama runs the model on the CPU with every core. If the PC becomes unstable under that load, cap it with the user environment variable `OLLAMA_WEB_NUM_THREAD` (for example `4`); it is sent to Ollama as `num_thread` on every request. Unset, Ollama picks.
+
 ## Managing SearXNG
 
 ```powershell

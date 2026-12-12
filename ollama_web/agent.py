@@ -995,6 +995,10 @@ class OllamaWebAgent:
         }
         if self.cpu_only:
             options["num_gpu"] = 0
+        # Optional CPU thread cap, for machines that become unstable under all-core inference load.
+        num_thread = os.environ.get("OLLAMA_WEB_NUM_THREAD", "").strip()
+        if num_thread.isdigit() and int(num_thread) > 0:
+            options["num_thread"] = int(num_thread)
 
         payload: dict[str, Any] = {
             "model": model_override or self.model,
