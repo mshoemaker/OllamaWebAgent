@@ -7,7 +7,7 @@ foreach ($name in @("remote_server.pid", "remote_tunnel.pid")) {
     if (Test-Path $f) {
         $pidVal = (Get-Content $f | Select-Object -First 1)
         if ($pidVal -match '^\d+$') {
-            Stop-Process -Id ([int]$pidVal) -Force
+            & taskkill.exe /PID ([int]$pidVal) /T /F 2>$null | Out-Null
             Write-Host "Stopped $name (PID $pidVal)"
         }
         Remove-Item $f -Force

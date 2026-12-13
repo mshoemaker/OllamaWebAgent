@@ -60,9 +60,20 @@ foreach ($h in ($hosts | Select-Object -Unique)) {
     $argsList += @("--allowed-host", $h)
 }
 
-$proc = Start-Process -FilePath $Py -ArgumentList $argsList -WorkingDirectory $RepoRoot `
-    -WindowStyle Hidden -PassThru -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog
-$proc.Id | Set-Content -Path $PidFile -Encoding ascii
+$quotedArgs = ($argsList | ForEach-Object {
+    if ($_ -match '\s') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+}) -join ' '
+$cmdLine = "cmd.exe /c `"`"$Py`" $quotedArgs > `"$OutLog`" 2> `"$ErrLog`"`""
+
+# Launch via Win32_Process.Create so the server is detached from SSH / terminal Job Objects.
+$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine      = $cmdLine
+    CurrentDirectory = $RepoRoot
+}
+if ($created.ReturnValue -ne 0) {
+    Write-Error "Failed to launch remote server (Win32_Process.Create returned $($created.ReturnValue))."
+    exit 1
+}
 
 # Wait for local health check
 $ready = $false
@@ -79,7 +90,11 @@ if (-not $ready) {
     exit 1
 }
 
-Write-Host "OllamaWebAgent Remote started (PID $($proc.Id)) on http://127.0.0.1:$Port"
+$listenPid = (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess)
+if (-not $listenPid) { $listenPid = $created.ProcessId }
+$listenPid | Set-Content -Path $PidFile -Encoding ascii
+
+Write-Host "OllamaWebAgent Remote started (PID $listenPid) on http://127.0.0.1:$Port"
 $tokenPath = Join-Path $env:USERPROFILE ".ollama-web-remote-token"
 if (Test-Path $tokenPath) {
     Write-Host "Auth token file: $tokenPath"
