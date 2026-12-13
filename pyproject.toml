@@ -14,11 +14,15 @@ dependencies = [
     "pillow>=13.0.0",
     "prompt-toolkit>=3.0.53",
     "truststore>=0.10.5",
+    "fastapi>=0.168.0",
+    "uvicorn>=0.56.0",
+    "websockets>=17.4",
 ]
 
 [project.scripts]
 ollama-web = "ollama_web.cli:main"
 ask-web = "ollama_web.cli:main"
+ollama-web-remote = "ollama_web.remote:main"
 
 [build-system]
 requires = ["hatchling"]

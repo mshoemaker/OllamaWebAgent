@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -27,6 +28,7 @@ from .agentic import (
     PermissionPolicy,
     TodoList,
     git_status_summary,
+    is_secret_read_path,
     run_foreground,
     run_post_edit_hooks,
     spool_tool_output,
@@ -792,6 +794,7 @@ class TurnResult:
     total_in_tokens: int = 0
     total_out_tokens: int = 0
     tokens_per_sec: float = 0.0
+    cancelled: bool = False
 
 
 class OllamaWebAgent:
@@ -811,6 +814,7 @@ class OllamaWebAgent:
         cwd: Path | None = None,
         cpu_only: bool = False,
         permission_mode: str = "ask",
+        remote_mode: bool = False,
     ) -> None:
         self.model = model
         self.ollama_url = ollama_url.rstrip("/")
@@ -822,6 +826,7 @@ class OllamaWebAgent:
         self.allow_actions = allow_actions
         self.memory_store = memory_store
         self.cpu_only = cpu_only
+        self.remote_mode = remote_mode
         self.cwd = (cwd or Path.cwd()).resolve()
         self.files = FileTracker()
         self.todos = TodoList()
@@ -831,6 +836,8 @@ class OllamaWebAgent:
         self.auto_compact = True
         self.on_notice: Callable[[str], None] | None = None
         self._pending_images: list[str] = []
+        self._active_client_lock = threading.Lock()
+        self._active_client: httpx.Client | None = None
         self.last_turn_struggled = False
         self.last_turn_failures = 0
         self.project_context_files: list[Path] = []
@@ -853,7 +860,17 @@ class OllamaWebAgent:
         self.project_context_block = block
         return files
 
-    def set_cwd(self, new_dir: str) -> tuple[bool, str]:
+    def cancel_active_stream(self) -> None:
+        """Close any active Ollama HTTP stream immediately so Stop unblocks stalled requests."""
+        with self._active_client_lock:
+            client = self._active_client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def set_cwd(self, new_dir: str, change_process_dir: bool | None = None) -> tuple[bool, str]:
         p = Path(new_dir).expanduser()
         if not p.is_absolute():
             p = self.cwd / p
@@ -861,7 +878,9 @@ class OllamaWebAgent:
         if not target.exists() or not target.is_dir():
             return False, f"Directory not found: {target}"
         self.cwd = target
-        os.chdir(target)
+        do_chdir = (not self.remote_mode) if change_process_dir is None else change_process_dir
+        if do_chdir:
+            os.chdir(target)
         self.refresh_project_context()
         self.messages[0] = {"role": "system", "content": self._system_prompt()}
         return True, str(target)
@@ -1043,6 +1062,7 @@ class OllamaWebAgent:
         think_override: bool | None = None,
         keep_alive: int | str | None = None,
         model_override: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, Any], int, int, float]:
         options: dict[str, Any] = {
             "num_ctx": self.num_ctx,
@@ -1078,7 +1098,13 @@ class OllamaWebAgent:
         eval_tokens = 0
         eval_seconds = 0.0
 
-        with local_client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
+        if cancel_event and cancel_event.is_set():
+            return {"role": "assistant", "content": ""}, 0, 0, 0.0
+
+        client = local_client(timeout=httpx.Timeout(300.0, connect=10.0))
+        with self._active_client_lock:
+            self._active_client = client
+        try:
             with client.stream(
                 "POST", f"{self.ollama_url}/api/chat", json=payload
             ) as resp:
@@ -1087,6 +1113,8 @@ class OllamaWebAgent:
                     raise RuntimeError(f"Ollama HTTP {resp.status_code}: {body}")
 
                 for line in resp.iter_lines():
+                    if cancel_event and cancel_event.is_set():
+                        break
                     if not line:
                         continue
                     chunk = json.loads(line)
@@ -1105,6 +1133,17 @@ class OllamaWebAgent:
                         eval_tokens = int(chunk.get("eval_count") or 0)
                         eval_ns = int(chunk.get("eval_duration") or 0)
                         eval_seconds = eval_ns / 1e9 if eval_ns > 0 else 0.0
+        except Exception:
+            if not (cancel_event and cancel_event.is_set()):
+                raise
+        finally:
+            with self._active_client_lock:
+                if self._active_client is client:
+                    self._active_client = None
+            try:
+                client.close()
+            except Exception:
+                pass
 
         result: dict[str, Any] = {
             "role": "assistant",
@@ -1116,7 +1155,11 @@ class OllamaWebAgent:
             result["tool_calls"] = tool_calls
         return result, prompt_tokens, eval_tokens, eval_seconds
 
-    def compact_history(self, keep_last: int = 0) -> tuple[bool, str, int, int]:
+    def compact_history(
+        self,
+        keep_last: int = 0,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bool, str, int, int]:
         """Summarize conversation history to free up context window. Returns (ok, summary, before_msgs, after_msgs)."""
         non_system = [m for m in self.messages if m.get("role") != "system"]
         if len(non_system) < 2:
@@ -1136,7 +1179,10 @@ class OllamaWebAgent:
             messages_override=req_messages,
             include_tools=False,
             think_override=False,
+            cancel_event=cancel_event,
         )
+        if cancel_event and cancel_event.is_set():
+            return False, "Compaction cancelled.", before_count, before_count
         self.session_in_tokens += p_tok
         self.session_out_tokens += e_tok
         self.session_eval_seconds += e_sec
@@ -1164,10 +1210,14 @@ class OllamaWebAgent:
         return True, summary, before_count, 2 + len(tail)
 
     # ------------------------------------------------------------ helpers for the new tools
-    def _maybe_auto_compact(self, threshold: float = 0.8) -> None:
+    def _maybe_auto_compact(
+        self,
+        threshold: float = 0.8,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         if not self.auto_compact or self.estimated_ctx_tokens() < threshold * self.num_ctx:
             return
-        ok, _, before, after = self.compact_history(keep_last=8)
+        ok, _, before, after = self.compact_history(keep_last=8, cancel_event=cancel_event)
         if ok and self.on_notice:
             self.on_notice(f"Context was {int(threshold * 100)}%+ full - auto-compacted {before} messages to {after}.")
 
@@ -1267,6 +1317,7 @@ class OllamaWebAgent:
         seen_calls: set[str],
         sources_by_url: dict[str, dict[str, str]],
         on_approval_needed: Callable[[str, dict[str, Any]], bool] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, Any], str]:
         blocked = self.guard.should_block(name, args)
         if blocked:
@@ -1346,7 +1397,7 @@ class OllamaWebAgent:
             if name == "download_file":
                 url = str(args.get("url", ""))
                 destination = str(args.get("destination", ""))
-                res = self.toolbox.download_file(url=url, destination=destination)
+                res = self.toolbox.download_file(url=url, destination=destination, cwd=self.cwd)
                 if res.get("error"):
                     return res, f"error: {res['error']}"
                 size_kb = res.get("bytes", 0) / 1024
@@ -1372,7 +1423,7 @@ class OllamaWebAgent:
                     after = args.get("after_pid")
                     res = self.jobs.start(command, work_dir, shell, int(after) if after else None)
                 else:
-                    res = run_foreground(command, work_dir, shell, timeout)
+                    res = run_foreground(command, work_dir, shell, timeout, cancel_event=cancel_event)
                 if evicted:
                     res["gpu_unloaded"] = evicted
                 if res.get("error"):
@@ -1431,7 +1482,10 @@ class OllamaWebAgent:
                 return res, f"Antigravity ({res['mode']}) replied ({len(res.get('response', '')):,} chars)"
 
         if name == "view_image":
-            return self._view_image(str(args.get("path", "")), str(args.get("question", "")))
+            img_path = str(args.get("path", ""))
+            if self.remote_mode and is_secret_read_path(resolve_path(img_path, self.cwd)):
+                return {"error": "Reading secret/credential paths is blocked in remote mode."}, "blocked secret path"
+            return self._view_image(img_path, str(args.get("question", "")))
         if name == "todo_write":
             ok, text = self.todos.set(args.get("items") or [])
             if not ok:
@@ -1439,8 +1493,12 @@ class OllamaWebAgent:
             self.messages[0] = {"role": "system", "content": self._system_prompt()}
             return {"status": "updated", "todos": text}, self.todos.summary()
         if name == "wait_for_job":
-            res = self.jobs.wait(args.get("pid") or "latest", str(args.get("until", "") or ""),
-                                 int(args.get("timeout", 300) or 300))
+            res = self.jobs.wait(
+                args.get("pid") or "latest",
+                str(args.get("until", "") or ""),
+                int(args.get("timeout", 300) or 300),
+                cancel_event=cancel_event,
+            )
             return res, f"{res.get('status', res.get('error'))}"
         if name == "git_status":
             res = git_status_summary(self.cwd)
@@ -1538,6 +1596,8 @@ class OllamaWebAgent:
             return res, f"read {chars:,} chars"
 
         if name == "read_file":
+            if self.remote_mode and is_secret_read_path(resolve_path(str(args.get("path", "")), self.cwd)):
+                return {"error": "Reading secret/credential paths is blocked in remote mode."}, "blocked secret path"
             res = read_file_tool(
                 path=str(args.get("path", "")),
                 cwd=self.cwd,
@@ -1563,17 +1623,25 @@ class OllamaWebAgent:
             return res, f"{res.get('count', 0)} item(s)"
 
         if name == "grep_files":
+            if self.remote_mode and is_secret_read_path(resolve_path(str(args.get("path", ".")), self.cwd)):
+                return {"error": "Searching secret/credential paths is blocked in remote mode."}, "blocked secret path"
             res = grep_files_tool(
                 pattern=str(args.get("pattern", "")),
                 path=str(args.get("path", ".")),
                 cwd=self.cwd,
                 file_glob=str(args.get("file_glob", "*")),
+                skip_path=is_secret_read_path if self.remote_mode else None,
             )
             if res.get("error"):
                 return res, f"error: {res['error']}"
             return res, f"{res.get('match_count', 0)} match(es)"
 
         if name == "save_memory":
+            if self.policy.mode == "plan":
+                return (
+                    {"status": "denied_by_mode", "error": "Plan mode is read-only (save_memory disabled)."},
+                    "blocked (plan mode)",
+                )
             fact = str(args.get("fact", "")).strip()
             if not self.memory_store:
                 return {"error": "Persistent memory store is not configured."}, "memory unavailable"
@@ -1598,10 +1666,11 @@ class OllamaWebAgent:
         on_thinking_start: Callable[[int], None] | None = None,
         on_approval_needed: Callable[[str, dict[str, Any]], bool] | None = None,
         on_token: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> TurnResult:
         """Run one full multi-step turn and return the final answer."""
         t0 = time.perf_counter()
-        self._maybe_auto_compact()
+        self._maybe_auto_compact(cancel_event=cancel_event)
         self.guard.reset()
         if hasattr(self.toolbox, "reset_turn"):
             self.toolbox.reset_turn()
@@ -1630,8 +1699,12 @@ class OllamaWebAgent:
         turn_out_tok = 0
         turn_eval_sec = 0.0
         keep_gpu_free_after_turn = False
+        was_cancelled = False
 
         for step in range(1, self.max_steps + 2):
+            if cancel_event and cancel_event.is_set():
+                was_cancelled = True
+                break
             allow_tools = step <= self.max_steps
             if on_thinking_start:
                 on_thinking_start(step)
@@ -1640,6 +1713,7 @@ class OllamaWebAgent:
                 include_tools=allow_tools,
                 on_token=on_token,
                 keep_alive=0 if keep_gpu_free_after_turn else None,
+                cancel_event=cancel_event,
             )
             if p_tok:
                 last_p_tok = p_tok
@@ -1654,6 +1728,13 @@ class OllamaWebAgent:
 
             if msg.get("thinking"):
                 all_thinking.append(msg["thinking"])
+
+            if cancel_event and cancel_event.is_set():
+                was_cancelled = True
+                partial = (msg.get("content") or "").strip()
+                final_answer = (partial + "\n\n[Stopped by user]").strip() if partial else "[Stopped by user]"
+                self.messages.append({"role": "assistant", "content": final_answer})
+                break
 
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
@@ -1684,6 +1765,17 @@ class OllamaWebAgent:
                 else:
                     args = dict(raw_args)
 
+                if cancel_event and cancel_event.is_set():
+                    was_cancelled = True
+                    self.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_name": name,
+                            "content": json.dumps({"status": "cancelled", "message": "Turn cancelled by user."}),
+                        }
+                    )
+                    continue
+
                 if on_tool_start:
                     on_tool_start(step, name, args)
 
@@ -1694,6 +1786,7 @@ class OllamaWebAgent:
                     seen_calls=seen_calls,
                     sources_by_url=sources_by_url,
                     on_approval_needed=on_approval_needed,
+                    cancel_event=cancel_event,
                 )
                 if (
                     name == "run_command"
@@ -1713,9 +1806,9 @@ class OllamaWebAgent:
                     on_tool_done(ev)
 
                 ok = not tool_output.get("error") and tool_output.get("status") not in (
-                    "denied_by_user", "blocked_repeat", "timeout", "error")
+                    "denied_by_user", "blocked_repeat", "timeout", "error", "cancelled")
                 warn = self.guard.record_result(ok)
-                if not ok and tool_output.get("status") != "denied_by_user":
+                if not ok and tool_output.get("status") not in ("denied_by_user", "cancelled"):
                     self.last_turn_failures += 1
                 if warn or tool_output.get("status") == "blocked_repeat":
                     self.last_turn_struggled = True
@@ -1729,6 +1822,14 @@ class OllamaWebAgent:
                         "content": spool_tool_output(name, tool_output),
                     }
                 )
+                if cancel_event and cancel_event.is_set():
+                    was_cancelled = True
+
+            if was_cancelled:
+                self._pending_images.clear()
+                final_answer = "[Stopped by user]"
+                self.messages.append({"role": "assistant", "content": final_answer})
+                break
 
             if self._pending_images:
                 self.messages.append({"role": "user", "content": "[Automated: the image(s) you asked to view]",
@@ -1739,7 +1840,7 @@ class OllamaWebAgent:
                 self.messages.append({"role": "user", "content": "[Automated notice - not from the user]\n"
                                       + "\n\n".join(job_notes)})
             self.messages[0] = {"role": "system", "content": self._system_prompt()}
-            self._maybe_auto_compact(threshold=0.85)
+            self._maybe_auto_compact(threshold=0.85, cancel_event=cancel_event)
 
             if step == self.max_steps:
                 self.messages.append(
@@ -1752,6 +1853,8 @@ class OllamaWebAgent:
                     }
                 )
 
+        if was_cancelled:
+            self._pending_images.clear()
         if self.last_turn_failures >= 3:
             self.last_turn_struggled = True
         ordered_sources = sorted(
@@ -1782,4 +1885,5 @@ class OllamaWebAgent:
             total_in_tokens=turn_in_tok,
             total_out_tokens=turn_out_tok,
             tokens_per_sec=tps,
+            cancelled=was_cancelled,
         )

@@ -2239,8 +2239,52 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Show health status of Ollama, SearXNG, workspace, and installed models.",
     )
+    parser.add_argument(
+        "--remote",
+        action="store_true",
+        help="Start the Remote Control web/PWA server bound to 127.0.0.1 (for Tailscale Serve or Cloudflare Access).",
+    )
+    parser.add_argument(
+        "--remote-port",
+        type=int,
+        default=8765,
+        help="Port for --remote server (default: 8765).",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Allowed Host header for --remote behind a tunnel (repeatable, e.g. *.ts.net).",
+    )
+    parser.add_argument(
+        "--rotate-token",
+        action="store_true",
+        help="Rotate the remote access token before starting --remote.",
+    )
+    parser.add_argument(
+        "--secure-cookies",
+        action="store_true",
+        help="Force Secure cookies on --remote (recommended behind HTTPS tunnels).",
+    )
 
     args = parser.parse_args(argv)
+    if args.remote:
+        from .remote import run_remote_server
+
+        remote_mode = args.mode if "--mode" in (argv or sys.argv[1:]) else "plan"
+        return run_remote_server(
+            port=args.remote_port,
+            model=args.model or DEFAULT_MODEL,
+            ollama_url=args.ollama_url,
+            searxng_url=args.searxng_url,
+            strict_searxng=args.strict_searxng,
+            num_ctx=args.ctx,
+            cpu_only=args.cpu,
+            mode=remote_mode,
+            rotate_token=args.rotate_token,
+            allowed_hosts=args.allowed_host,
+            force_secure_cookies=args.secure_cookies,
+        )
     console = Console()
 
     session_store = SessionStore(SESSIONS_DIR)

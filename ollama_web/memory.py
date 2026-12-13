@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
+import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -81,6 +85,26 @@ class SessionStore:
     def __init__(self, sessions_dir: Path) -> None:
         self.sessions_dir = sessions_dir
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    def _atomic_write_text(self, path: Path, content: str) -> None:
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(content, encoding="utf-8")
+        try:
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     def _path_for(self, session_id: str) -> Path:
         safe = _slugify(session_id, max_len=80)
@@ -101,6 +125,8 @@ class SessionStore:
         sources: list[dict[str, str]] | None = None,
         created_at: str = "",
         token_stats: dict[str, Any] | None = None,
+        cwd: str = "",
+        mode: str = "",
     ) -> Path:
         compact = _compact_messages_for_storage(messages)
         user_msgs = [m.get("content", "") for m in compact if m.get("role") == "user" and m.get("content")]
@@ -108,30 +134,37 @@ class SessionStore:
         now = _now_iso()
         path = self._path_for(session_id)
 
-        if not created_at and path.exists():
-            try:
-                old = json.loads(path.read_text(encoding="utf-8"))
-                created_at = old.get("created_at", now)
-                if not name:
-                    name = old.get("name", "")
-            except Exception:
-                pass
+        with self._lock:
+            if not created_at and path.exists():
+                try:
+                    old = json.loads(path.read_text(encoding="utf-8"))
+                    created_at = old.get("created_at", now)
+                    if not name:
+                        name = old.get("name", "")
+                    if not cwd:
+                        cwd = str(old.get("cwd") or "")
+                    if not mode:
+                        mode = str(old.get("mode") or "")
+                except Exception:
+                    pass
 
-        payload = {
-            "session_id": session_id,
-            "name": name or session_id,
-            "model": model,
-            "think": think,
-            "created_at": created_at or now,
-            "updated_at": now,
-            "turns": len(user_msgs),
-            "preview": preview,
-            "last_sources": sources or [],
-            "token_stats": token_stats or {},
-            "messages": compact,
-        }
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        return path
+            payload = {
+                "session_id": session_id,
+                "name": name or session_id,
+                "model": model,
+                "think": think,
+                "cwd": cwd,
+                "mode": mode,
+                "created_at": created_at or now,
+                "updated_at": now,
+                "turns": len(user_msgs),
+                "preview": preview,
+                "last_sources": sources or [],
+                "token_stats": token_stats or {},
+                "messages": compact,
+            }
+            self._atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            return path
 
     def rename_or_save_as(
         self,
@@ -222,9 +255,23 @@ class SessionStore:
         info = self.resolve(selector)
         if not info:
             return None
-        if info.path.exists():
-            info.path.unlink()
+        with self._lock:
+            if info.path.exists():
+                info.path.unlink()
         return info
+
+    def delete_exact(self, session_id: str) -> SessionInfo | None:
+        """Delete only an exact session_id match (never index or substring)."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            for s in self.list_sessions():
+                if s.session_id == sid:
+                    if s.path.exists():
+                        s.path.unlink()
+                    return s
+        return None
 
 
 class MemoryStore:

@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1117">
+  <title>OllamaWebAgent Remote</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="login-view" class="login-screen hidden">
+    <div class="login-card">
+      <div class="login-logo">
+        <img src="/static/icon.svg" alt="OllamaWebAgent" width="44" height="44">
+        <div>
+          <h1>OllamaWebAgent</h1>
+          <p class="muted">Remote Control</p>
+        </div>
+      </div>
+      <form id="login-form">
+        <label for="token-input">Access Token</label>
+        <input id="token-input" type="password" autocomplete="current-password" placeholder="Paste remote access token" required>
+        <button type="submit" id="login-btn" class="btn primary full">Sign In</button>
+        <p id="login-error" class="error-text hidden"></p>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div>
+          <strong id="host-label">OllamaWeb</strong>
+          <div class="muted small" id="sidebar-sub">Remote Control</div>
+        </div>
+        <button id="close-drawer-btn" class="icon-btn" title="Close menu">&times;</button>
+      </div>
+
+      <div class="sidebar-section">
+        <button id="new-session-btn" class="btn primary full">+ New Session</button>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-title">Session Controls</div>
+        <label class="field">
+          <span>Mode</span>
+          <select id="mode-select"></select>
+        </label>
+        <label class="field">
+          <span>Model</span>
+          <select id="model-select"></select>
+        </label>
+        <label class="field">
+          <span>Project Bookmark</span>
+          <select id="project-select">
+            <option value="">-- Jump to project --</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Working Folder</span>
+          <div class="inline-row">
+            <input id="cwd-input" type="text" placeholder="D:\sandbox\...">
+            <button id="cwd-apply-btn" class="btn small">Set</button>
+          </div>
+        </label>
+        <label class="toggle-row">
+          <input id="think-toggle" type="checkbox">
+          <span>Enable thinking tokens</span>
+        </label>
+      </div>
+
+      <div class="sidebar-section sessions-section">
+        <div class="section-title">Sessions</div>
+        <div id="sessions-list" class="sessions-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="logout-btn" class="btn danger-outline full">Sign Out</button>
+      </div>
+    </aside>
+
+    <main class="main-col">
+      <header class="topbar">
+        <button id="menu-btn" class="icon-btn" title="Menu">&#9776;</button>
+        <div class="topbar-title">
+          <div id="session-title" class="title-text">Loading...</div>
+          <div class="meta-line">
+            <span id="conn-dot" class="dot offline"></span>
+            <span id="status-text">Connecting...</span>
+            <span id="ctx-badge" class="pill muted-pill"></span>
+          </div>
+        </div>
+        <span id="mode-badge" class="pill mode-plan">plan</span>
+      </header>
+
+      <div id="todo-bar" class="todo-bar hidden"></div>
+
+      <section id="chat-feed" class="chat-feed"></section>
+
+      <section id="approval-dock" class="approval-dock hidden"></section>
+
+      <footer class="composer-wrap">
+        <div id="image-preview-bar" class="image-preview-bar hidden"></div>
+        <form id="composer-form" class="composer-form">
+          <input id="image-input" type="file" accept="image/*" multiple class="hidden">
+          <button type="button" id="attach-btn" class="icon-btn" title="Attach image">&#128247;</button>
+          <textarea id="prompt-input" rows="1" placeholder="Message Ollama or type /help..."></textarea>
+          <button type="submit" id="send-btn" class="btn primary">Send</button>
+          <button type="button" id="stop-btn" class="btn danger hidden">Stop</button>
+        </form>
+      </footer>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -8,7 +8,7 @@ import io
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 IGNORED_DIRS = {
     ".git",
@@ -186,6 +186,7 @@ def grep_files_tool(
     file_glob: str = "*",
     case_sensitive: bool = False,
     max_matches: int = 60,
+    skip_path: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Search for text/regex across files in a directory."""
     if not (pattern or "").strip():
@@ -220,6 +221,8 @@ def grep_files_tool(
                 files_to_scan.append(fpath)
 
     for fpath in files_to_scan:
+        if skip_path and skip_path(fpath):
+            continue
         try:
             if fpath.stat().st_size > 2 * 1024 * 1024:
                 continue
@@ -272,25 +275,33 @@ def make_unified_diff(old_text: str, new_text: str, label: str, max_lines: int =
     )
     if not diff_lines:
         return "(no changes)"
-    if len(diff_lines) > max_lines:
+    if max_lines > 0 and len(diff_lines) > max_lines:
         extra = len(diff_lines) - max_lines
         diff_lines = diff_lines[:max_lines] + [f"... (+{extra} more diff lines)"]
     return "\n".join(diff_lines)
 
 
-def preview_write_file(path: str, content: str, cwd: Path) -> tuple[Path, bool, str]:
-    """Return (resolved_path, existed, diff_or_preview_text)."""
+def preview_write_file(
+    path: str,
+    content: str,
+    cwd: Path,
+    max_lines: int = 80,
+) -> tuple[Path, bool, str]:
+    """Return (resolved_path, existed, diff_or_preview_text). Pass max_lines=0 for full untruncated preview."""
     target = resolve_path(path, cwd)
     if target.exists() and target.is_file():
         try:
             old = target.read_text(encoding="utf-8", errors="replace")
         except Exception:
             old = ""
-        return target, True, make_unified_diff(old, content, target.name)
+        return target, True, make_unified_diff(old, content, target.name, max_lines=max_lines)
     lines = content.splitlines()
-    preview = "\n".join(f"+{line}" for line in lines[:40])
-    if len(lines) > 40:
-        preview += f"\n... (+{len(lines) - 40} more lines)"
+    limit = 40 if max_lines == 80 else max_lines
+    if limit > 0 and len(lines) > limit:
+        preview = "\n".join(f"+{line}" for line in lines[:limit])
+        preview += f"\n... (+{len(lines) - limit} more lines)"
+    else:
+        preview = "\n".join(f"+{line}" for line in lines)
     return target, False, preview
 
 
@@ -349,6 +360,7 @@ def preview_edit_file(
     cwd: Path,
     replace_all: bool = False,
     edits: list[dict[str, Any]] | None = None,
+    max_lines: int = 80,
 ) -> tuple[Path, int, str, str]:
     """Return (resolved_path, replacements, diff_text, error_msg). Pass `edits` for a multi-edit."""
     fpath = resolve_path(path, cwd)
@@ -364,7 +376,7 @@ def preview_edit_file(
     new, count, err = _apply_edits(old, plan)
     if err:
         return fpath, 0, "", err
-    return fpath, count, make_unified_diff(old, new, fpath.name), ""
+    return fpath, count, make_unified_diff(old, new, fpath.name, max_lines=max_lines), ""
 
 
 def edit_file_tool(

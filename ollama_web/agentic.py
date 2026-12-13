@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -168,6 +169,44 @@ def _inside(path: Path, root: Path) -> bool:
         return False
 
 
+SENSITIVE_EDIT_FILENAMES = {
+    "hooks.json",
+    "approved_commands.json",
+    ".ollama-web-remote-token",
+    ".env",
+    ".env.local",
+    ".env.production",
+}
+
+
+def is_sensitive_edit_path(path: Path) -> bool:
+    """Files that can trigger code execution, weaken permissions, or leak secrets."""
+    resolved = path.resolve()
+    name = resolved.name.lower()
+    if name in SENSITIVE_EDIT_FILENAMES or name.startswith(".env."):
+        return True
+    parts = [p.lower() for p in resolved.parts]
+    if ".git" in parts or ".ollama-web" in parts or ".ssh" in parts:
+        return True
+    return False
+
+
+def is_secret_read_path(path: Path) -> bool:
+    """Sensitive credential files blocked from remote read/grep tools."""
+    resolved = path.resolve()
+    name = resolved.name.lower()
+    if name == ".ollama-web-remote-token":
+        return True
+    parts = [p.lower() for p in resolved.parts]
+    if ".ssh" in parts and (
+        name.startswith("id_")
+        or name.endswith((".pem", ".key", ".ppk"))
+        or name in ("authorized_keys", "administrators_authorized_keys")
+    ):
+        return True
+    return False
+
+
 class PermissionPolicy:
     def __init__(self, mode: str = "ask") -> None:
         self.mode = mode if mode in PERMISSION_MODES else "ask"
@@ -184,6 +223,8 @@ class PermissionPolicy:
             return "ask", "high-stakes command (irreversible or outward-facing)"
         if name in EDIT_TOOLS:
             target = resolve(str(args.get("path", "")), cwd)
+            if is_sensitive_edit_path(target):
+                return "ask", "modifies sensitive config/hook/git/secret file"
             if not _inside(target, cwd):
                 return "ask", "writes outside the working folder"
             if self.mode in ("accept-edits", "auto"):
@@ -210,26 +251,119 @@ def shell_argv(command: str, shell: str = "powershell") -> list[str]:
     return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", wrapped]
 
 
-def run_foreground(command: str, cwd: Path, shell: str = "powershell", timeout: int = 60,
-                   max_output_chars: int = 12000) -> dict[str, Any]:
-    timeout = max(5, min(int(timeout or 60), 600))
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            return
+        except Exception:
+            pass
     try:
-        proc = subprocess.run(shell_argv(command, shell), cwd=str(cwd), capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
-        out, err = (proc.stdout or "").strip(), (proc.stderr or "").strip()
-        return {
-            "status": "completed", "shell": shell, "command": command, "cwd": str(cwd),
-            "exit_code": proc.returncode,
-            "stdout": out[-max_output_chars:], "stderr": err[-max_output_chars:],
-            "stdout_truncated": len(out) > max_output_chars, "stderr_truncated": len(err) > max_output_chars,
-        }
-    except subprocess.TimeoutExpired:
-        return {"status": "timeout", "shell": shell, "command": command,
-                "error": f"Timed out after {timeout}s. For long work use background: true and wait_for_job."}
+        proc.kill()
+    except Exception:
+        pass
+
+
+def run_foreground(
+    command: str,
+    cwd: Path,
+    shell: str = "powershell",
+    timeout: int = 60,
+    max_output_chars: int = 12000,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    timeout = max(5, min(int(timeout or 60), 600))
+    if cancel_event and cancel_event.is_set():
+        return {"status": "cancelled", "shell": shell, "command": command, "error": "Cancelled by user."}
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            shell_argv(command, shell),
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=flags,
+        )
     except FileNotFoundError as exc:
         return {"status": "error", "error": f"Shell not found for '{shell}': {exc}"}
     except Exception as exc:  # pragma: no cover
         return {"status": "error", "error": f"Failed to run command: {exc}"}
+
+    out_buf: list[str] = []
+    err_buf: list[str] = []
+
+    def _drain(stream: Any, target: list[str]) -> None:
+        try:
+            if stream is not None:
+                target.append(stream.read())
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + timeout
+    cancelled = False
+    timed_out = False
+    while proc.poll() is None:
+        if cancel_event and cancel_event.is_set():
+            cancelled = True
+            _kill_process_tree(proc)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            _kill_process_tree(proc)
+            break
+        time.sleep(0.1)
+
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+
+    out = "".join(out_buf).strip()
+    err = "".join(err_buf).strip()
+    if cancelled:
+        return {
+            "status": "cancelled",
+            "shell": shell,
+            "command": command,
+            "cwd": str(cwd),
+            "stdout": out[-max_output_chars:],
+            "stderr": err[-max_output_chars:],
+            "error": "Command cancelled by user.",
+        }
+    if timed_out:
+        return {
+            "status": "timeout",
+            "shell": shell,
+            "command": command,
+            "error": f"Timed out after {timeout}s. For long work use background: true and wait_for_job.",
+        }
+    return {
+        "status": "completed",
+        "shell": shell,
+        "command": command,
+        "cwd": str(cwd),
+        "exit_code": proc.returncode,
+        "stdout": out[-max_output_chars:],
+        "stderr": err[-max_output_chars:],
+        "stdout_truncated": len(out) > max_output_chars,
+        "stderr_truncated": len(err) > max_output_chars,
+    }
 
 
 # --------------------------------------------------------------------------- background jobs
@@ -343,7 +477,13 @@ class JobManager:
         except (TypeError, ValueError):
             return None
 
-    def wait(self, selector: str | int | None, until: str = "", timeout: int = 300) -> dict[str, Any]:
+    def wait(
+        self,
+        selector: str | int | None,
+        until: str = "",
+        timeout: int = 300,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         job = self.find(selector)
         if not job:
             return {"error": "No background job found with that PID in this session."}
@@ -351,6 +491,8 @@ class JobManager:
         pattern = re.compile(until) if until else None
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if cancel_event and cancel_event.is_set():
+                return {"status": "cancelled", "pid": job.pid, "tail": _tail(job.log_file), "error": "Cancelled by user."}
             text = ""
             try:
                 text = job.log_file.read_text(encoding="utf-8", errors="replace")
@@ -361,7 +503,11 @@ class JobManager:
             if job.finished():
                 job.notified_model = True
                 return {"status": "finished", "pid": job.pid, "exit_code": job.exit_code(), "tail": _tail(job.log_file)}
-            time.sleep(2)
+            if cancel_event:
+                if cancel_event.wait(timeout=2.0):
+                    return {"status": "cancelled", "pid": job.pid, "tail": _tail(job.log_file), "error": "Cancelled by user."}
+            else:
+                time.sleep(2)
         return {"status": "still_running", "pid": job.pid, "waited_seconds": timeout, "tail": _tail(job.log_file)}
 
     def stop(self, pid: int) -> dict[str, Any]:

@@ -132,8 +132,9 @@ def suggest_command_prefix(command: str) -> str:
     return parts[0]
 
 
-def resolve_download_path(url: str, destination: str = "") -> Path:
+def resolve_download_path(url: str, destination: str = "", cwd: Path | None = None) -> Path:
     """Resolve destination file path cleanly for a URL download."""
+    base_dir = (cwd or Path.cwd()).resolve()
     dest = (destination or "").strip()
     parsed = urlparse(url)
     url_filename = Path(unquote(parsed.path)).name or "downloaded_file"
@@ -141,11 +142,11 @@ def resolve_download_path(url: str, destination: str = "") -> Path:
     url_filename = re.sub(r'[<>:"/\\|?*]', "_", url_filename) or "downloaded_file"
 
     if not dest:
-        return (Path.cwd() / url_filename).resolve()
+        return (base_dir / url_filename).resolve()
 
     target = Path(dest).expanduser()
     if not target.is_absolute():
-        target = Path.cwd() / target
+        target = base_dir / target
 
     # If user gave an existing directory or trailing slash, place file inside it
     if dest.endswith(("/", "\\")) or (target.exists() and target.is_dir()):
@@ -1019,6 +1020,7 @@ class WebToolbox:
         url: str,
         destination: str = "",
         max_bytes: int = 500 * 1024 * 1024,
+        cwd: Path | None = None,
     ) -> dict[str, Any]:
         """Stream a public http/https file to disk and return size + SHA-256."""
         url = (url or "").strip()
@@ -1026,7 +1028,7 @@ class WebToolbox:
         if not ok:
             return {"url": url, "error": reason}
 
-        target = resolve_download_path(url, destination)
+        target = resolve_download_path(url, destination, cwd=cwd)
         target.parent.mkdir(parents=True, exist_ok=True)
         temp_path = target.with_suffix(target.suffix + ".part")
 

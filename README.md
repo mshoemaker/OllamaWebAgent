@@ -167,3 +167,26 @@ On a machine without a usable GPU, Ollama runs the model on the CPU with every c
 D:\Sandbox\OllamaWebAgent\start-searxng.ps1
 D:\Sandbox\OllamaWebAgent\stop-searxng.ps1
 ```
+
+## Remote Control (Web & Mobile PWA)
+
+Drive `OllamaWebAgent` from your phone or another browser over **Tailscale (`tailscale serve`)** or **Cloudflare Tunnel + Access**:
+
+```powershell
+# Local web UI only (http://127.0.0.1:8765, defaults to read-only `plan` mode)
+ollama-web --remote
+# or: ollama-web-remote --mode ask --allowed-host server.your-tailnet.ts.net --secure-cookies
+
+# Background server + tunnel helpers:
+.\start-remote.ps1 -Tunnel tailscale
+.\start-remote.ps1 -Tunnel cloudflare   # quick test tunnel (forced to plan mode)
+.\stop-remote.ps1
+```
+
+Key security & mobile features:
+- **Private by default:** binds strictly to `127.0.0.1`, requires a persisted 32-byte access token (`%USERPROFILE%\.ollama-web-remote-token`, rotatable via `--rotate-token`), exchanges it for an `HttpOnly; SameSite=Strict` session cookie with login rate-limiting and `Host`/`Origin` validation.
+- **Safe remote policy:** defaults to read-only `plan` mode (`ask` and `accept-edits` available; `auto` disabled unless `--allow-remote-auto` is passed), ignores `approved_commands.json`, blocks reading secret files (`.ollama-web-remote-token`, `.ssh/id_*`), and always requires approval for sensitive edits (`hooks.json`, `.git/`, `.env`).
+- **Mobile-first PWA:** live streaming, Stop button (cancels in-flight streams and kills foreground command trees), WebSocket replay/resync across disconnects, image uploads, and full untruncated unified-diff Approve/Deny cards with auto-deny countdowns.
+- **XSS-hardened Markdown:** HTML-escapes all model/web output first, blocks remote Markdown images, and enforces `script-src 'self'` CSP.
+
+Tests: `.venv\Scripts\python.exe tests\test_remote.py`
