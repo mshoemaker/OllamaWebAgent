@@ -178,6 +178,8 @@ class PermissionPolicy:
             return "deny", "Plan mode is read-only. Describe the change you would make instead of making it."
         if name in ("ask_claude", "ask_antigravity"):
             return "ask", "uses cloud quota"
+        if name == "generate_image" and str(args.get("backend", "auto")).strip().lower() == "agy":
+            return "ask", "uses cloud quota (Antigravity image generation)"
         if name == "run_command" and is_high_stakes_command(str(args.get("command", ""))):
             return "ask", "high-stakes command (irreversible or outward-facing)"
         if name in EDIT_TOOLS:

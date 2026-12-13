@@ -19,6 +19,7 @@ from rich.text import Text
 
 from .agent import OllamaWebAgent, ToolEvent
 from .consultants import consult_antigravity, consult_claude, find_antigravity, find_claude
+from .image_gen import generate_image_tool, image_gen_status, resolve_backend, resolve_output_path
 from .extras import (
     copy_to_clipboard,
     extract_code_blocks,
@@ -109,6 +110,7 @@ ALL_SLASH_COMMANDS = [
     "/agy",
     "/antigravity",
     "/image",
+    "/draw",
     "/paste",
     "/clear-images",
     "/context",
@@ -875,6 +877,40 @@ def _make_approval_handler(
                     return True
                 return ans in ("y", "yes")
 
+            if name == "generate_image":
+                req_b = str(args.get("backend") or "auto")
+                chosen_b = resolve_backend(req_b)
+                target_out = resolve_output_path(agent.cwd, str(args.get("output_path") or ""), backend=chosen_b)
+                w_show = int(args.get("width") or (768 if chosen_b == "comfyui" else 1024))
+                h_show = int(args.get("height") or (512 if chosen_b == "comfyui" else 1024))
+                prompt_text = str(args.get("prompt", "")).strip()
+                preview = prompt_text[:800] + ("\n... [truncated]" if len(prompt_text) > 800 else "")
+                note_line = (
+                    "Uses cloud quota (Antigravity)."
+                    if chosen_b == "agy"
+                    else "Runs locally — Ollama VRAM will be unloaded first for your GPU."
+                )
+                body = Text()
+                body.append("Backend: ", style="bold")
+                body.append(f"{chosen_b}" + (f" (requested: {req_b})" if req_b != chosen_b else "") + "\n")
+                body.append("Size:    ", style="bold")
+                body.append(f"{w_show}x{h_show}\n")
+                body.append("Save:    ", style="bold")
+                body.append(f"{target_out}\n")
+                body.append("Note:    ", style="bold green" if chosen_b != "agy" else "bold yellow")
+                body.append(note_line + "\n\n", style="green" if chosen_b != "agy" else "yellow")
+                body.append("Prompt:\n", style="bold")
+                body.append(preview)
+                console.print(
+                    Panel(
+                        body,
+                        title="[bold cyan]Approval Required: Generate Image[/bold cyan]",
+                        border_style="cyan",
+                    )
+                )
+                ans = console.input(f"[bold yellow]Generate image with {chosen_b}? [y/N]: [/bold yellow]").strip().lower()
+                return ans in ("y", "yes")
+
             if name in ("ask_claude", "ask_antigravity"):
                 label = "Claude Code" if name == "ask_claude" else "Antigravity"
                 mode = str(args.get("mode") or ("advisory" if name == "ask_claude" else "plan"))
@@ -1311,6 +1347,7 @@ def _repl(
                     "  /context                 Show working directory, loaded project docs & context token usage\n"
                     "  /compact                 Summarize conversation history to free up context window\n"
                     "  /image <path> [question] Attach a local image (or immediately ask about it)\n"
+                    "  /draw [flags] <prompt>   Generate an image (--sdxl|--comfyui|--agy, --size WxH, --steps N, --out path)\n"
                     "  /paste [question]        Attach a Windows clipboard screenshot (or immediately ask about it)\n"
                     "  /clear-images            Remove any queued image attachments\n"
                     "\n[bold]Sessions & Memory:[/bold]\n"
@@ -1598,6 +1635,89 @@ def _repl(
                     )
                 else:
                     console.print("[green]CPU-only mode: OFF[/green] (GPU acceleration restored on next turn).")
+                continue
+            elif cmd == "/draw":
+                if not arg.strip():
+                    st = image_gen_status()
+                    table = Table(title="Image Generation Backends (/draw)", show_header=True)
+                    table.add_column("Backend", style="bold cyan", no_wrap=True)
+                    table.add_column("Status", no_wrap=True)
+                    table.add_column("Details")
+                    table.add_row(
+                        "sdxl",
+                        "[green]READY[/green]" if st["sdxl"]["available"] else "[red]MISSING[/red]",
+                        f"Local SDXL (auto fp32 on GTX 16xx) — {st['sdxl']['script']}",
+                    )
+                    table.add_row(
+                        "comfyui",
+                        "[green]RUNNING[/green]" if st["comfyui"]["available"] else "[yellow]STOPPED[/yellow]",
+                        f"{st['comfyui']['url']} (start: {st['comfyui']['start_script']})",
+                    )
+                    table.add_row(
+                        "agy",
+                        "[green]READY[/green]" if st["agy"]["available"] else "[red]MISSING[/red]",
+                        "Cloud Antigravity image generator (uses cloud quota)",
+                    )
+                    console.print(table)
+                    console.print(
+                        "[dim]Usage: /draw [--sdxl|--comfyui|--agy] [--size WxH] [--steps N] [--out file.png] <prompt>[/dim]"
+                    )
+                    continue
+                try:
+                    tokens = shlex.split(arg)
+                except ValueError:
+                    tokens = arg.split()
+                d_backend = "auto"
+                d_w = 0
+                d_h = 0
+                d_steps = 0
+                d_out = ""
+                prompt_tokens: list[str] = []
+                i = 0
+                while i < len(tokens):
+                    tok = tokens[i]
+                    if tok in ("--sdxl", "--comfyui", "--agy"):
+                        d_backend = tok[2:]
+                    elif tok == "--size" and i + 1 < len(tokens):
+                        i += 1
+                        parts_sz = tokens[i].lower().split("x")
+                        if len(parts_sz) == 2 and parts_sz[0].isdigit() and parts_sz[1].isdigit():
+                            d_w, d_h = int(parts_sz[0]), int(parts_sz[1])
+                    elif tok == "--steps" and i + 1 < len(tokens) and tokens[i + 1].isdigit():
+                        i += 1
+                        d_steps = int(tokens[i])
+                    elif tok == "--out" and i + 1 < len(tokens):
+                        i += 1
+                        d_out = tokens[i]
+                    else:
+                        prompt_tokens.append(tok)
+                    i += 1
+                d_prompt = " ".join(prompt_tokens).strip()
+                if not d_prompt:
+                    console.print("[yellow]Please provide a prompt after /draw.[/yellow]")
+                    continue
+                chosen_b = resolve_backend(d_backend)
+                if chosen_b in ("sdxl", "comfyui"):
+                    unloaded = agent.unload_vram()
+                    if unloaded:
+                        console.print(f"[dim]Unloaded Ollama VRAM first: {', '.join(unloaded)}[/dim]")
+                console.print(f"[cyan]Generating image with {chosen_b}...[/cyan]")
+                res = generate_image_tool(
+                    prompt=d_prompt,
+                    cwd=agent.cwd,
+                    backend=chosen_b,
+                    output_path=d_out,
+                    width=d_w,
+                    height=d_h,
+                    steps=d_steps,
+                )
+                if res.get("error"):
+                    console.print(f"[red]Image generation failed ({chosen_b}):[/red] {res['error']}")
+                else:
+                    kb = (res.get("size_bytes") or 0) / 1024
+                    console.print(
+                        f"[green]Saved[/green] {res['path']} ({kb:.0f} KB, {res.get('elapsed_s', '?')}s via {chosen_b})"
+                    )
                 continue
             elif cmd == "/unload":
                 unloaded = agent.unload_vram()

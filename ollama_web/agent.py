@@ -13,6 +13,7 @@ from typing import Any, Callable
 import httpx
 
 from .consultants import consult_antigravity, consult_claude
+from .image_gen import generate_image_tool, resolve_backend
 from .memory import MemoryStore
 from .net import local_client
 from .search import WebToolbox, is_gpu_heavy_command
@@ -606,6 +607,59 @@ ACTION_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "generate_image",
+            "description": (
+                "Generate an image from a text prompt and save it to disk. Supports three backends: "
+                "'sdxl' (local Stable Diffusion XL via BookStudio, auto fp32 on GTX 1660 Ti), "
+                "'comfyui' (local ComfyUI server on 127.0.0.1:8188), and "
+                "'agy' (cloud Antigravity image generator; uses cloud quota — only pick 'agy' if user asks for it). "
+                "Local backends automatically unload Ollama from GPU VRAM before running. "
+                "Inspect the generated image afterward with `view_image`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Detailed visual description of the image to generate.",
+                    },
+                    "backend": {
+                        "type": "string",
+                        "enum": ["auto", "sdxl", "comfyui", "agy"],
+                        "description": "auto (default): uses ComfyUI if running, else local SDXL, else agy.",
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional output image path (defaults to generated_images/<backend>_<timestamp>.png).",
+                    },
+                    "width": {
+                        "type": "integer",
+                        "description": "Image width in pixels (multiple of 64; e.g. 1024, 832, 1216, 768).",
+                    },
+                    "height": {
+                        "type": "integer",
+                        "description": "Image height in pixels (multiple of 64; e.g. 1024, 1216, 832, 512).",
+                    },
+                    "steps": {
+                        "type": "integer",
+                        "description": "Diffusion steps for local backends (default 25 for sdxl, 30 for comfyui).",
+                    },
+                    "negative_prompt": {
+                        "type": "string",
+                        "description": "Optional negative prompt for sdxl/comfyui.",
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "description": "Optional integer seed for reproducible local renders.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "stop_job",
             "description": "Stop a background job and all of its child processes by PID.",
             "parameters": {
@@ -624,6 +678,7 @@ APPROVAL_REQUIRED_TOOLS = {
     "run_command",
     "write_file",
     "edit_file",
+    "generate_image",
     "ask_claude",
     "ask_antigravity",
 }
@@ -645,10 +700,10 @@ def build_system_prompt(
         action_rules = (
             "\nLocal capabilities & safety rules:\n"
             "7. You HAVE real, working local tools enabled on this Windows PC: `read_file` (supports text & PDFs), "
-            "`list_files`, `grep_files`, `write_file`, `edit_file`, `download_file`, `run_command`, "
-            "`ask_claude`, and `ask_antigravity`. NEVER say 'I cannot download files', 'I cannot read local files', "
-            "'I cannot run commands', or 'I cannot contact Claude/Antigravity' — when the user asks, call the "
-            "appropriate tool directly! The CLI handles [y/N] approval automatically.\n"
+            "`list_files`, `grep_files`, `write_file`, `edit_file`, `download_file`, `run_command`, `generate_image`, "
+            "`ask_claude`, and `ask_antigravity`. NEVER say 'I cannot download files', 'I cannot generate images', "
+            "'I cannot read local files', 'I cannot run commands', or 'I cannot contact Claude/Antigravity' — when "
+            "the user asks, call the appropriate tool directly! The CLI handles [y/N] approval automatically.\n"
             "8. Prefer `read_file`, `list_files`, `grep_files`, `write_file`, and `edit_file` over `run_command` "
             "for working with files and code. Read a file before editing it.\n"
             "9. If the user asks to download a file or program without providing a direct URL, first use "
@@ -1338,6 +1393,32 @@ class OllamaWebAgent:
                 if res.get("error"):
                     return res, f"error: {res['error']}"
                 return res, f"Claude ({res['mode']}/{res['model']}) replied ({len(res.get('response', '')):,} chars)"
+
+            if name == "generate_image":
+                req_backend = str(args.get("backend", "auto") or "auto")
+                chosen_backend = resolve_backend(req_backend)
+                evicted: list[str] = []
+                if chosen_backend in ("sdxl", "comfyui"):
+                    evicted = self.unload_vram()
+                seed_raw = args.get("seed")
+                res = generate_image_tool(
+                    prompt=str(args.get("prompt", "")),
+                    cwd=self.cwd,
+                    backend=chosen_backend,
+                    output_path=str(args.get("output_path", "") or ""),
+                    width=int(args.get("width") or 0),
+                    height=int(args.get("height") or 0),
+                    steps=int(args.get("steps") or 0),
+                    negative_prompt=str(args.get("negative_prompt", "") or ""),
+                    seed=int(seed_raw) if seed_raw is not None and str(seed_raw).strip() != "" else None,
+                )
+                if evicted:
+                    res["gpu_unloaded"] = evicted
+                if res.get("error"):
+                    return res, f"error ({chosen_backend}): {res['error']}"
+                size_kb = (res.get("size_bytes") or 0) / 1024
+                gpu_note = " (VRAM freed)" if evicted else ""
+                return res, f"{chosen_backend} saved {size_kb:.0f} KB in {res.get('elapsed_s', '?')}s{gpu_note} -> {res.get('path', '')}"
 
             if name == "ask_antigravity":
                 res = consult_antigravity(
