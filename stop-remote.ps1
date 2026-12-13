@@ -16,8 +16,14 @@ foreach ($name in @("remote_server.pid", "remote_tunnel.pid")) {
 
 $tsFlag = Join-Path $LogDir "remote_tailscale.flag"
 if (Test-Path $tsFlag) {
-    if (Get-Command tailscale -ErrorAction SilentlyContinue) {
-        & tailscale serve --https=443 off 2>$null
+    $tsBin = (Get-Command tailscale -ErrorAction SilentlyContinue).Source
+    if (-not $tsBin) {
+        foreach ($cand in @("C:\Program Files\Tailscale\tailscale.exe", "C:\Program Files (x86)\Tailscale\tailscale.exe")) {
+            if (Test-Path $cand) { $tsBin = $cand; break }
+        }
+    }
+    if ($tsBin) {
+        & $tsBin serve --https=443 off 2>$null
     }
     Remove-Item $tsFlag -Force
 }

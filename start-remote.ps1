@@ -86,16 +86,21 @@ if (Test-Path $tokenPath) {
 }
 
 if ($Tunnel -eq "tailscale") {
-    $ts = Get-Command tailscale -ErrorAction SilentlyContinue
-    if (-not $ts) {
+    $tsBin = (Get-Command tailscale -ErrorAction SilentlyContinue).Source
+    if (-not $tsBin) {
+        foreach ($cand in @("C:\Program Files\Tailscale\tailscale.exe", "C:\Program Files (x86)\Tailscale\tailscale.exe")) {
+            if (Test-Path $cand) { $tsBin = $cand; break }
+        }
+    }
+    if (-not $tsBin) {
         Write-Warning "tailscale CLI not found. Install with: winget install Tailscale.Tailscale"
         exit 0
     }
-    & tailscale serve --bg "http://127.0.0.1:$Port"
+    & $tsBin serve --bg "http://127.0.0.1:$Port"
     if ($LASTEXITCODE -eq 0) {
         "443" | Set-Content -Path (Join-Path $LogDir "remote_tailscale.flag") -Encoding ascii
     }
-    & tailscale serve status
+    & $tsBin serve status
 } elseif ($Tunnel -eq "cloudflare") {
     $cf = Get-Command cloudflared -ErrorAction SilentlyContinue
     if (-not $cf) {
