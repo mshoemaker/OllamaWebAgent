@@ -52,9 +52,13 @@ from .workspace import (
     preview_write_file,
 )
 
-DEFAULT_MODEL = os.environ.get("OLLAMA_WEB_MODEL", "qwen3.5:4b")
+DEFAULT_MODEL = os.environ.get("OLLAMA_WEB_MODEL", "auto")
 DEFAULT_SEARXNG = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888")
-DEFAULT_OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+DEFAULT_OLLAMA = (
+    os.environ.get("COLIBRI_URL")
+    or os.environ.get("OLLAMA_HOST")
+    or "http://127.0.0.1:8000"
+)
 DEFAULT_CTX = int(os.environ.get("OLLAMA_WEB_CTX", "32768"))
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 NOTES_FILE = Path(
@@ -1223,7 +1227,7 @@ def _repl(
     resume_selector: str | None = None,
     explicit_model: bool = False,
 ) -> int:
-    ok_ollama, _ = agent.check_ollama()
+    ok_ollama, msg_ollama = agent.check_ollama()
     ok_sx, _ = agent.toolbox.check_searxng()
 
     current_session_id: str | None = None
@@ -1286,7 +1290,7 @@ def _repl(
         _print_resume_recap(console, resumed_data)
 
     if not ok_ollama:
-        console.print("[red]Warning:[/red] Ollama does not appear to be running at " + agent.ollama_url)
+        console.print("[red]Warning:[/red] " + msg_ollama)
 
     def _warn_if_no_vision() -> None:
         caps = agent.model_capabilities(agent.model)

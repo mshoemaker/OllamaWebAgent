@@ -797,13 +797,20 @@ class TurnResult:
     cancelled: bool = False
 
 
+DEFAULT_BACKEND_URL = (
+    os.environ.get("COLIBRI_URL")
+    or os.environ.get("OLLAMA_HOST")
+    or "http://127.0.0.1:8000"
+)
+
+
 class OllamaWebAgent:
-    """Multi-step tool-calling research & workspace agent backed by Ollama."""
+    """Multi-step tool-calling research & workspace agent backed by Colibri (OpenAI API) or Ollama."""
 
     def __init__(
         self,
-        model: str = "qwen3.5:4b",
-        ollama_url: str = "http://127.0.0.1:11434",
+        model: str = "auto",
+        ollama_url: str = DEFAULT_BACKEND_URL,
         toolbox: WebToolbox | None = None,
         num_ctx: int = 32768,
         think: bool = False,
@@ -818,6 +825,9 @@ class OllamaWebAgent:
     ) -> None:
         self.model = model
         self.ollama_url = ollama_url.rstrip("/")
+        self._backend_kind: str | None = None
+        self._colibri_active_model: str = ""
+        self._colibri_modalities: list[str] = ["text"]
         self.toolbox = toolbox or WebToolbox()
         self.num_ctx = num_ctx
         self.think = think
@@ -958,20 +968,66 @@ class OllamaWebAgent:
             "turns": self.session_turns,
         }
 
+    def _detect_backend(self, force: bool = False) -> str:
+        """Return 'colibri' (OpenAI-compatible /v1 API) or 'ollama' (/api/chat)."""
+        if self._backend_kind and not force:
+            return self._backend_kind
+        try:
+            with local_client(timeout=3.0) as client:
+                # Probe Colibri / OpenAI-compatible /v1/models first (or /api/version if on :11434)
+                if ":11434" in self.ollama_url:
+                    r = client.get(f"{self.ollama_url}/api/version")
+                    if r.status_code == 200:
+                        self._backend_kind = "ollama"
+                        return "ollama"
+                r = client.get(f"{self.ollama_url}/v1/models")
+                if r.status_code == 200:
+                    data = r.json().get("data") or []
+                    if data and isinstance(data[0], dict):
+                        self._colibri_active_model = str(data[0].get("id") or "")
+                        mods = data[0].get("input_modalities") or ["text"]
+                        self._colibri_modalities = [str(x) for x in mods]
+                        if self.model in ("", "auto"):
+                            self.model = self._colibri_active_model
+                    self._backend_kind = "colibri"
+                    return "colibri"
+                r = client.get(f"{self.ollama_url}/api/version")
+                if r.status_code == 200:
+                    self._backend_kind = "ollama"
+                    return "ollama"
+        except Exception:
+            pass
+        return "ollama" if ":11434" in self.ollama_url else "colibri"
+
     def check_ollama(self) -> tuple[bool, str]:
         try:
             with local_client(timeout=4.0) as client:
+                kind = self._detect_backend(force=True)
+                if kind == "colibri":
+                    resp = client.get(f"{self.ollama_url}/health")
+                    resp.raise_for_status()
+                    h = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+                    arch = h.get("arch") or "colibri"
+                    model_id = self._colibri_active_model or self.model or "ready"
+                    return True, f"Colibri ({model_id}, {arch}) at {self.ollama_url}"
                 resp = client.get(f"{self.ollama_url}/api/version")
                 resp.raise_for_status()
                 ver = resp.json().get("version", "unknown")
                 return True, f"Ollama {ver} at {self.ollama_url}"
         except Exception as exc:
-            return False, f"Ollama unreachable at {self.ollama_url}: {exc}"
+            label = "Ollama" if ":11434" in self.ollama_url else "Colibri"
+            return False, f"{label} unreachable at {self.ollama_url}: {exc}"
 
     def loaded_models(self) -> list[dict[str, Any]]:
-        """Return currently VRAM/RAM-loaded Ollama models from /api/ps."""
+        """Return currently loaded models from Colibri (/v1/models) or Ollama (/api/ps)."""
         try:
             with local_client(timeout=5.0) as client:
+                if self._detect_backend() == "colibri":
+                    resp = client.get(f"{self.ollama_url}/v1/models")
+                    if resp.status_code == 200:
+                        data = resp.json().get("data") or []
+                        return [{"name": d.get("id", ""), "model": d.get("id", "")} for d in data if isinstance(d, dict)]
+                    return []
                 resp = client.get(f"{self.ollama_url}/api/ps")
                 if resp.status_code == 200:
                     return resp.json().get("models", []) or []
@@ -980,7 +1036,9 @@ class OllamaWebAgent:
         return []
 
     def unload_vram(self) -> list[str]:
-        """Evict all currently loaded Ollama models from GPU VRAM immediately."""
+        """Evict all currently loaded Ollama models from GPU VRAM immediately (no-op on Colibri)."""
+        if self._detect_backend() == "colibri":
+            return []
         unloaded: list[str] = []
         running = self.loaded_models()
         targets = [str(m.get("name") or m.get("model") or "") for m in running]
@@ -1003,12 +1061,40 @@ class OllamaWebAgent:
         return unloaded
 
     def list_models(self) -> list[dict[str, Any]]:
-        """List installed Ollama models with capability flags."""
+        """List available models with capability flags (Colibri /v1/models or Ollama /api/tags)."""
         with local_client(timeout=10.0) as client:
+            if self._detect_backend() == "colibri":
+                resp = client.get(f"{self.ollama_url}/v1/models")
+                resp.raise_for_status()
+                data = resp.json().get("data") or []
+                enriched: list[dict[str, Any]] = []
+                for m in data:
+                    if not isinstance(m, dict):
+                        continue
+                    name = str(m.get("id") or "")
+                    mods = [str(x).lower() for x in (m.get("input_modalities") or ["text"])]
+                    has_vision = any(v in mods for v in ("image", "vision", "images"))
+                    caps = ["tools", "thinking"] + (["vision"] if has_vision else [])
+                    enriched.append(
+                        {
+                            "name": name,
+                            "size_gb": 0.0,
+                            "capabilities": caps,
+                            "supports_tools": True,
+                            "supports_thinking": True,
+                            "supports_vision": has_vision,
+                        }
+                    )
+                if enriched:
+                    self._colibri_active_model = enriched[0]["name"]
+                    if self.model in ("", "auto"):
+                        self.model = self._colibri_active_model
+                return enriched
+
             resp = client.get(f"{self.ollama_url}/api/tags")
             resp.raise_for_status()
             models = resp.json().get("models", [])
-            enriched: list[dict[str, Any]] = []
+            enriched = []
             for m in models:
                 name = m.get("name", "")
                 size_gb = round((m.get("size") or 0) / (1024**3), 1)
@@ -1036,6 +1122,9 @@ class OllamaWebAgent:
             return enriched
 
     def model_capabilities(self, model_name: str | None = None) -> list[str]:
+        if self._detect_backend() == "colibri":
+            has_vision = any(v in [m.lower() for m in self._colibri_modalities] for v in ("image", "vision", "images"))
+            return ["tools", "thinking"] + (["vision"] if has_vision else [])
         target = model_name or self.model
         try:
             with local_client(timeout=5.0) as client:
@@ -1054,6 +1143,252 @@ class OllamaWebAgent:
         self.cpu_only = bool(enabled)
         return self.unload_vram()
 
+    def _to_openai_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Convert internal Ollama-style message history to OpenAI Chat Completions format."""
+        out: list[dict[str, Any]] = []
+        pending_ids: list[tuple[str, str]] = []
+        call_seq = 0
+        for m in messages:
+            role = m.get("role", "user")
+            if role == "assistant":
+                item: dict[str, Any] = {"role": "assistant", "content": m.get("content") or ""}
+                tcs = m.get("tool_calls") or []
+                if tcs:
+                    oa_tcs: list[dict[str, Any]] = []
+                    for tc in tcs:
+                        fn = tc.get("function") or {}
+                        name = str(fn.get("name") or "")
+                        raw_args = fn.get("arguments")
+                        if isinstance(raw_args, str):
+                            args_str = raw_args
+                        else:
+                            args_str = json.dumps(raw_args if raw_args is not None else {})
+                        call_seq += 1
+                        cid = str(tc.get("id") or f"call_{call_seq}")
+                        pending_ids.append((name, cid))
+                        oa_tcs.append(
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {"name": name, "arguments": args_str},
+                            }
+                        )
+                    item["tool_calls"] = oa_tcs
+                out.append(item)
+            elif role == "tool":
+                tname = str(m.get("tool_name") or m.get("name") or "")
+                cid = str(m.get("tool_call_id") or "")
+                if not cid:
+                    for idx, (pn, pid) in enumerate(pending_ids):
+                        if pn == tname or not tname:
+                            cid = pid
+                            pending_ids.pop(idx)
+                            break
+                    if not cid:
+                        call_seq += 1
+                        cid = f"call_{call_seq}"
+                tool_item: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": str(m.get("content") or ""),
+                }
+                if tname:
+                    tool_item["name"] = tname
+                out.append(tool_item)
+            else:
+                imgs = m.get("images") or []
+                if imgs and role == "user":
+                    parts: list[dict[str, Any]] = []
+                    if m.get("content"):
+                        parts.append({"type": "text", "text": str(m["content"])})
+                    for b64 in imgs:
+                        url = b64 if str(b64).startswith("data:") else f"data:image/jpeg;base64,{b64}"
+                        parts.append({"type": "image_url", "image_url": {"url": url}})
+                    out.append({"role": role, "content": parts})
+                else:
+                    out.append({"role": role, "content": str(m.get("content") or "")})
+        return out
+
+    def _call_openai_compat(
+        self,
+        messages_override: list[dict[str, Any]] | None = None,
+        include_tools: bool = True,
+        on_token: Callable[[str], None] | None = None,
+        think_override: bool | None = None,
+        model_override: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[dict[str, Any], int, int, float]:
+        if not self._colibri_active_model:
+            try:
+                self.list_models()
+            except Exception:
+                pass
+        req_model = model_override or self.model
+        if self._colibri_active_model and (req_model in ("", "auto") or req_model != self._colibri_active_model):
+            req_model = self._colibri_active_model
+
+        use_think = self.think if think_override is None else think_override
+        payload: dict[str, Any] = {
+            "model": req_model or "colibri",
+            "messages": self._to_openai_messages(
+                messages_override if messages_override is not None else self.messages
+            ),
+            "stream": True,
+            "temperature": self.temperature,
+        }
+        if not use_think:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if include_tools:
+            payload["tools"] = (
+                READ_ONLY_TOOLS + ACTION_TOOLS
+                if self.allow_actions and self.policy.mode != "plan"
+                else READ_ONLY_TOOLS
+            )
+
+        content_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tc_acc: dict[int, dict[str, Any]] = {}
+        prompt_tokens = 0
+        eval_tokens = 0
+        t_start = time.perf_counter()
+        t_first_tok: float | None = None
+        chunk_count = 0
+
+        if cancel_event and cancel_event.is_set():
+            return {"role": "assistant", "content": ""}, 0, 0, 0.0
+
+        headers: dict[str, str] = {"Accept": "text/event-stream"}
+        api_key = os.environ.get("COLI_API_KEY", "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        client = local_client(timeout=httpx.Timeout(600.0, connect=10.0))
+        with self._active_client_lock:
+            self._active_client = client
+        try:
+            with client.stream(
+                "POST",
+                f"{self.ollama_url}/v1/chat/completions",
+                json=payload,
+                headers=headers,
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = resp.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(f"Colibri HTTP {resp.status_code}: {body}")
+
+                for line in resp.iter_lines():
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    if not line or not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if not raw or raw == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(raw)
+                    except Exception:
+                        continue
+
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        if usage.get("prompt_tokens"):
+                            prompt_tokens = int(usage["prompt_tokens"])
+                        if usage.get("completion_tokens"):
+                            eval_tokens = int(usage["completion_tokens"])
+
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+
+                    rc = delta.get("reasoning_content")
+                    if rc:
+                        if t_first_tok is None:
+                            t_first_tok = time.perf_counter()
+                        thinking_parts.append(str(rc))
+                        chunk_count += 1
+
+                    dtcs = delta.get("tool_calls") or []
+                    for dtc in dtcs:
+                        idx = int(dtc.get("index", 0))
+                        entry = tc_acc.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if dtc.get("id"):
+                            entry["id"] = str(dtc["id"])
+                        fn = dtc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += str(fn["arguments"])
+                        if t_first_tok is None:
+                            t_first_tok = time.perf_counter()
+                        chunk_count += 1
+
+                    tok = delta.get("content")
+                    if tok:
+                        if t_first_tok is None:
+                            t_first_tok = time.perf_counter()
+                        token = str(tok)
+                        content_parts.append(token)
+                        chunk_count += 1
+                        if on_token and not tc_acc:
+                            on_token(token)
+        except Exception:
+            if not (cancel_event and cancel_event.is_set()):
+                raise
+        finally:
+            with self._active_client_lock:
+                if self._active_client is client:
+                    self._active_client = None
+            try:
+                client.close()
+            except Exception:
+                pass
+
+        eval_seconds = max(0.01, time.perf_counter() - (t_first_tok or t_start))
+        if eval_tokens == 0 and chunk_count > 0:
+            eval_tokens = chunk_count
+
+        tool_calls: list[dict[str, Any]] = []
+        for idx in sorted(tc_acc.keys()):
+            entry = tc_acc[idx]
+            raw_a = entry["function"]["arguments"]
+            try:
+                parsed_a = json.loads(raw_a) if raw_a else {}
+            except Exception:
+                parsed_a = {"raw": raw_a}
+            tool_calls.append(
+                {
+                    "id": entry["id"] or f"call_{idx + 1}",
+                    "type": "function",
+                    "function": {
+                        "name": entry["function"]["name"],
+                        "arguments": parsed_a,
+                    },
+                }
+            )
+
+        content_text = "".join(content_parts)
+        thinking_text = "".join(thinking_parts)
+        if not thinking_text and "<think>" in content_text:
+            s_idx = content_text.find("<think>")
+            e_idx = content_text.find("</think>", s_idx + 7)
+            if e_idx != -1:
+                thinking_text = content_text[s_idx + 7 : e_idx].strip()
+                content_text = (content_text[:s_idx] + content_text[e_idx + 8 :]).lstrip("\n")
+
+        result: dict[str, Any] = {
+            "role": "assistant",
+            "content": content_text,
+        }
+        if thinking_text:
+            result["thinking"] = thinking_text
+        if tool_calls:
+            result["tool_calls"] = tool_calls
+        return result, prompt_tokens, eval_tokens, eval_seconds
+
     def _call_ollama(
         self,
         messages_override: list[dict[str, Any]] | None = None,
@@ -1064,6 +1399,15 @@ class OllamaWebAgent:
         model_override: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, Any], int, int, float]:
+        if self._detect_backend() == "colibri":
+            return self._call_openai_compat(
+                messages_override=messages_override,
+                include_tools=include_tools,
+                on_token=on_token,
+                think_override=think_override,
+                model_override=model_override,
+                cancel_event=cancel_event,
+            )
         options: dict[str, Any] = {
             "num_ctx": self.num_ctx,
             "temperature": self.temperature,
@@ -1770,6 +2114,7 @@ class OllamaWebAgent:
                     self.messages.append(
                         {
                             "role": "tool",
+                            "tool_call_id": str(tc.get("id") or ""),
                             "tool_name": name,
                             "content": json.dumps({"status": "cancelled", "message": "Turn cancelled by user."}),
                         }
@@ -1818,6 +2163,7 @@ class OllamaWebAgent:
                 self.messages.append(
                     {
                         "role": "tool",
+                        "tool_call_id": str(tc.get("id") or ""),
                         "tool_name": name,
                         "content": spool_tool_output(name, tool_output),
                     }

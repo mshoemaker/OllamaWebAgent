@@ -19,7 +19,11 @@
     "node --version",
     "docker ps",
     "nvidia-smi",
-    "powershell"
+    "powershell",
+    "systeminfo",
+    "wmic",
+    "Get-EventLog",
+    "which"
   ],
   "always_prompt_substrings": [
     "|",

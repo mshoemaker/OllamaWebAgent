@@ -664,8 +664,12 @@ class RemoteSessionManager:
     def __init__(
         self,
         *,
-        default_model: str = "qwen3.5:4b",
-        ollama_url: str = "http://127.0.0.1:11434",
+        default_model: str = "auto",
+        ollama_url: str = (
+            os.environ.get("COLIBRI_URL")
+            or os.environ.get("OLLAMA_HOST")
+            or "http://127.0.0.1:8000"
+        ),
         searxng_url: str = "http://127.0.0.1:8888",
         strict_searxng: bool = False,
         num_ctx: int = 32768,
@@ -1314,11 +1318,20 @@ def create_remote_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    def _extract_bearer(headers: Any) -> str:
+        raw = str(headers.get("authorization") or headers.get("Authorization") or "").strip()
+        if raw.lower().startswith("bearer "):
+            return raw[7:].strip()
+        return ""
+
     def require_auth(request: Request) -> str:
         sid = request.cookies.get(COOKIE_NAME)
-        if not auth.is_valid_session(sid):
-            raise HTTPException(status_code=401, detail="Authentication required.")
-        return sid or ""
+        if auth.is_valid_session(sid):
+            return sid or ""
+        bearer = _extract_bearer(request.headers)
+        if bearer and auth.verify_token(bearer):
+            return "bearer"
+        raise HTTPException(status_code=401, detail="Authentication required.")
 
     def _is_secure_request(request: Request) -> bool:
         if force_secure_cookies:
@@ -1393,7 +1406,9 @@ def create_remote_app(
 
     @app.get("/api/auth/me")
     async def auth_me(request: Request) -> dict[str, Any]:
-        return {"authenticated": auth.is_valid_session(request.cookies.get(COOKIE_NAME))}
+        bearer = _extract_bearer(request.headers)
+        ok = auth.is_valid_session(request.cookies.get(COOKIE_NAME)) or (bool(bearer) and auth.verify_token(bearer))
+        return {"authenticated": ok}
 
     @app.post("/api/login")
     async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
@@ -1520,7 +1535,8 @@ def create_remote_app(
         if not is_host_allowed(host_hdr, hosts_allow) or not is_origin_allowed(origin_hdr, host_hdr, hosts_allow):
             await websocket.close(code=1008, reason="Host/Origin not allowed")
             return
-        if not auth.is_valid_session(websocket.cookies.get(COOKIE_NAME)):
+        bearer = _extract_bearer(websocket.headers)
+        if not auth.is_valid_session(websocket.cookies.get(COOKIE_NAME)) and not (bearer and auth.verify_token(bearer)):
             await websocket.close(code=4401, reason="Unauthorized")
             return
 
@@ -1591,8 +1607,12 @@ def run_remote_server(
     *,
     host: str = "127.0.0.1",
     port: int = DEFAULT_REMOTE_PORT,
-    model: str = "qwen3.5:4b",
-    ollama_url: str = "http://127.0.0.1:11434",
+    model: str = "auto",
+    ollama_url: str = (
+        os.environ.get("COLIBRI_URL")
+        or os.environ.get("OLLAMA_HOST")
+        or "http://127.0.0.1:8000"
+    ),
     searxng_url: str = "http://127.0.0.1:8888",
     strict_searxng: bool = False,
     num_ctx: int = 32768,
@@ -1655,8 +1675,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=DEFAULT_REMOTE_PORT, help=f"Port (default: {DEFAULT_REMOTE_PORT}).")
-    parser.add_argument("-m", "--model", default=os.environ.get("OLLAMA_WEB_MODEL", "qwen3.5:4b"))
-    parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"))
+    parser.add_argument("-m", "--model", default=os.environ.get("OLLAMA_WEB_MODEL", "auto"))
+    parser.add_argument(
+        "--ollama-url",
+        default=os.environ.get("COLIBRI_URL") or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:8000",
+    )
     parser.add_argument("--searxng-url", default=os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888"))
     parser.add_argument("--strict-searxng", action="store_true")
     parser.add_argument("--ctx", type=int, default=int(os.environ.get("OLLAMA_WEB_CTX", "32768")))
