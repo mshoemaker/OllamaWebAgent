@@ -33,6 +33,7 @@ from .extras import (
     tail_job_log,
 )
 from .memory import MemoryStore, SessionStore
+from . import colibri_profiles
 from . import net
 from .router import ModelRouter, RouteDecision
 from .search import (
@@ -128,6 +129,10 @@ ALL_SLASH_COMMANDS = [
     "/forget",
     "/model",
     "/models",
+    "/fast",
+    "/expert",
+    "/profile",
+    "/lean",
     "/note",
     "/allow",
     "/actions",
@@ -950,6 +955,37 @@ def _make_approval_handler(
     return on_approval_needed
 
 
+def _print_profiles(console: Console, agent: OllamaWebAgent) -> None:
+    cfg = colibri_profiles.load_config()
+    for name, p in cfg["profiles"].items():
+        url = str(p.get("url", "")).rstrip("/")
+        up, mid = colibri_profiles.probe(url)
+        mark = "[bold green]*[/bold green]" if url == agent.ollama_url else " "
+        status = f"[green]{mid or 'up'}[/green]" if up else "[red]not running[/red]"
+        default = " [dim](default)[/dim]" if name == cfg.get("default") else ""
+        console.print(f" {mark} [bold]{name}[/bold]{default}  {url}  {status}  [dim]{p.get('description', '')}[/dim]")
+    console.print("[dim]Switch with /fast, /expert or /profile <name>. Profiles live in colibri_models.json.[/dim]")
+
+
+def _switch_profile(console: Console, agent: OllamaWebAgent, name: str) -> bool:
+    url = colibri_profiles.profile_url(name)
+    if not url:
+        console.print(f"[red]Unknown profile '{name}'.[/red] Known: {', '.join(colibri_profiles.profile_names())}")
+        return False
+    up, mid = colibri_profiles.probe(url)
+    if not up:
+        console.print(f"[red]The '{name}' Colibri server at {url} is not running.[/red] "
+                      "Start it with G:\\colibri-data\\start-colibri.ps1")
+        return False
+    agent.use_server(url, profile=name)
+    router = getattr(agent, "router", None)
+    if router is not None:
+        router.pinned = True
+    console.print(f"[green]Switched to {name}:[/green] {mid} at {url} "
+                  f"[dim](conversation kept; lean mode {'on' if agent.lean_active() else 'off'})[/dim]")
+    return True
+
+
 def _route_before_turn(console: Console, agent: OllamaWebAgent, prompt: str, has_images: bool,
                        interactive: bool) -> None:
     """Auto-switch on clear signals, or ask the user when a different model might do better."""
@@ -1274,6 +1310,10 @@ def _repl(
     )
 
     device_badge = "[yellow]CPU-only[/yellow]" if agent.cpu_only else "[green]GPU[/green]"
+    if agent._detect_backend() == "colibri":
+        lean_txt = "lean" if agent.lean_active() else "full tools"
+        device_badge = (f"Colibri [bold]{agent.profile}[/bold], {lean_txt}" if agent.profile
+                        else f"Colibri, {lean_txt}") + " [dim]- /fast /expert /lean[/dim]"
     console.print(
         Panel.fit(
             f"[bold cyan]Ollama Web & Workspace Agent[/bold cyan]\n"
@@ -1366,6 +1406,10 @@ def _repl(
                     "  /claude [flags] <prompt> Ask Claude Code directly (--readonly or --agent; default advisory)\n"
                     "  /agy [flags] <prompt>    Ask Antigravity directly (--auto for edits; default plan)\n"
                     "\n[bold]Models, Search & Safety:[/bold]\n"
+                    "  /fast                    Colibri: switch to the fast model (default)\n"
+                    "  /expert                  Colibri: switch to the expert model (bigger, slower; history kept)\n"
+                    "  /profile [name]          Colibri: list profiles, or switch to one (colibri_models.json)\n"
+                    "  /lean [on|off|auto]      Lean mode: short prompt + file tools only (auto = on for Colibri)\n"
                     "  /model <name>            Switch Ollama model\n"
                     "  /models                  List installed models, capabilities & notes\n"
                     "  /note <model> <comment>  Set/update the 'Best Used For' note for a model\n"
@@ -1940,6 +1984,27 @@ def _repl(
             elif cmd == "/sources":
                 _print_sources(console, agent.last_sources)
                 continue
+            elif cmd in ("/fast", "/expert", "/profile"):
+                name = cmd[1:] if cmd != "/profile" else arg.strip().lower()
+                if not name:
+                    _print_profiles(console, agent)
+                    continue
+                _switch_profile(console, agent, name)
+                continue
+            elif cmd == "/lean":
+                choice = arg.strip().lower()
+                if choice in ("on", "off", "auto"):
+                    agent.lean = {"on": True, "off": False, "auto": None}[choice]
+                    agent.messages[0] = {"role": "system", "content": agent._system_prompt()}
+                state = "on" if agent.lean_active() else "off"
+                setting = "auto" if agent.lean is None else ("on" if agent.lean else "off")
+                tools = ", ".join(t["function"]["name"] for t in agent.tool_specs())
+                console.print(f"[cyan]Lean mode:[/cyan] {state} (setting: {setting}). "
+                              f"[dim]Tools offered: {tools}[/dim]")
+                if not choice:
+                    console.print("[dim]Usage: /lean on|off|auto (off = full tool set: web search, images, jobs...; "
+                                  "much slower on a CPU model)[/dim]")
+                continue
             elif cmd == "/think":
                 agent.think = not agent.think
                 console.print(f"[cyan]Thinking mode:[/cyan] {'on' if agent.think else 'off'}")
@@ -2183,6 +2248,43 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_OLLAMA,
         help=f"Ollama base URL (default: {DEFAULT_OLLAMA})",
     )
+    profile_group = parser.add_mutually_exclusive_group()
+    profile_group.add_argument(
+        "--fast",
+        dest="profile",
+        action="store_const",
+        const="fast",
+        help="Use the fast Colibri model (the default; see colibri_models.json).",
+    )
+    profile_group.add_argument(
+        "--expert",
+        dest="profile",
+        action="store_const",
+        const="expert",
+        help="Use the expert Colibri model (bigger and slower). Switch any time with /expert and /fast.",
+    )
+    profile_group.add_argument(
+        "--profile",
+        dest="profile",
+        default=None,
+        help="Use a named Colibri profile from colibri_models.json.",
+    )
+    lean_group = parser.add_mutually_exclusive_group()
+    lean_group.add_argument(
+        "--lean",
+        dest="lean",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Lean mode: short prompt and only the file tools (automatic on Colibri).",
+    )
+    lean_group.add_argument(
+        "--full",
+        dest="lean",
+        action="store_const",
+        const=False,
+        help="Full tool set (web search, images, jobs...) even on Colibri. Much slower on a CPU model.",
+    )
     parser.add_argument(
         "--strict-searxng",
         action="store_true",
@@ -2305,13 +2407,30 @@ def main(argv: list[str] | None = None) -> int:
     explicit_model = args.model is not None
     selected_model = args.model or DEFAULT_MODEL
 
+    # Colibri profiles (fast / expert): used unless a backend URL was given explicitly.
+    raw_argv = list(argv if argv is not None else sys.argv[1:])
+    explicit_url = any(a == "--ollama-url" or a.startswith("--ollama-url=") for a in raw_argv) or bool(
+        os.environ.get("COLIBRI_URL") or os.environ.get("OLLAMA_HOST")
+    )
+    profile_name = ""
+    backend_url = args.ollama_url
+    profile_notice = ""
+    if args.profile and args.profile not in colibri_profiles.profile_names():
+        console.print(f"[red]Unknown profile '{args.profile}'.[/red] "
+                      f"Known: {', '.join(colibri_profiles.profile_names())}")
+        return 2
+    if args.profile or not explicit_url:
+        profile_name, p_url, profile_notice = colibri_profiles.resolve(args.profile)
+        if p_url:
+            backend_url = p_url
+
     toolbox = WebToolbox(
         searxng_url=args.searxng_url,
         allow_ddg_fallback=not args.strict_searxng,
     )
     agent = OllamaWebAgent(
         model=selected_model,
-        ollama_url=args.ollama_url,
+        ollama_url=backend_url,
         toolbox=toolbox,
         num_ctx=args.ctx,
         think=args.think or args.show_thinking,
@@ -2320,9 +2439,18 @@ def main(argv: list[str] | None = None) -> int:
         memory_store=memory_store,
         cpu_only=args.cpu,
         permission_mode=args.mode,
+        lean=args.lean,
+        profile=profile_name,
     )
     agent.on_notice = lambda text: console.print(f"[dim cyan]{text}[/dim cyan]")
-    agent.router = ModelRouter(agent, default_model=selected_model, pinned=args.model is not None, mode=args.router)
+    if profile_notice and not (args.plain or args.as_json):
+        console.print(f"[yellow]{profile_notice}[/yellow]")
+    # Routing picks between Ollama models; a Colibri server serves one model, so it stays off there
+    # (use /fast and /expert instead).
+    router_mode = args.router
+    if router_mode is None and agent._detect_backend() == "colibri":
+        router_mode = "off"
+    agent.router = ModelRouter(agent, default_model=selected_model, pinned=args.model is not None, mode=router_mode)
     if args.uncensored:
         unc = agent.router.uncensored_model()
         if unc:

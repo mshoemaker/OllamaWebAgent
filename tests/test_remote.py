@@ -80,16 +80,23 @@ def test_sensitive_paths_and_plan_mode_security() -> None:
     # Plan mode blocks every approval-required tool AND save_memory
     mgr = _make_manager(tmp, default_mode="plan")
     rs = mgr.create_session(name="plan-test")
-    for tname, targs in [
+    plan_cases = [
         ("write_file", {"path": "x.txt", "content": "hi"}),
         ("run_command", {"command": "echo hi"}),
         ("ask_claude", {"prompt": "hi"}),
         ("ask_antigravity", {"prompt": "hi"}),
         ("generate_image", {"prompt": "cat"}),
         ("save_memory", {"fact": "secret"}),
-    ]:
+    ]
+    rs.agent.lean = False  # the full tool set: every tool reaches the plan-mode policy
+    for tname, targs in plan_cases:
         out, _ = rs.agent._execute_tool(tname, targs, set(), {})
         assert out.get("status") == "denied_by_mode", f"{tname} not denied in plan mode: {out}"
+    rs.agent.lean = True  # lean mode: blocked too, as unavailable or by the policy
+    for tname, targs in plan_cases:
+        out, _ = rs.agent._execute_tool(tname, targs, set(), {})
+        assert out.get("status") in ("denied_by_mode", "unavailable"), f"{tname} not blocked in lean plan mode: {out}"
+    rs.agent.lean = None
 
     # Remote mode blocks reading secret files AND skips them during recursive grep_files
     tok_dir = tmp / "fake_home"
