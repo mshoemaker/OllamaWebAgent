@@ -494,7 +494,10 @@ class RemoteSession:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=500)
         with self._lock:
             self._subscribers.add(q)
-            if since <= 0 or (self._events and since < self._events[0]["seq"] - 1):
+            # since > self._seq means the client's counter is from an older server process (seq
+            # restarts at 0 on restart). Without a resync the browser would drop every new event
+            # as "already seen" and the turn would look dead.
+            if since <= 0 or since > self._seq or (self._events and since < self._events[0]["seq"] - 1):
                 snap = self._snapshot_unlocked()
                 return q, [], snap
             missed = [e for e in self._events if e["seq"] > since]
