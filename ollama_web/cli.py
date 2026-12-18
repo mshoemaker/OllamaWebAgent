@@ -17,7 +17,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from .agent import OllamaWebAgent, ToolEvent
+from .agent import OllamaWebAgent, ToolEvent, resolve_backend_urls
 from .consultants import consult_antigravity, consult_claude, find_antigravity, find_claude
 from .image_gen import generate_image_tool, image_gen_status, resolve_backend, resolve_output_path
 from .extras import (
@@ -54,11 +54,7 @@ from .workspace import (
 
 DEFAULT_MODEL = os.environ.get("OLLAMA_WEB_MODEL", "auto")
 DEFAULT_SEARXNG = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888")
-DEFAULT_OLLAMA = (
-    os.environ.get("COLIBRI_URL")
-    or os.environ.get("OLLAMA_HOST")
-    or "http://127.0.0.1:8000"
-)
+DEFAULT_OLLAMA, DEFAULT_FALLBACK = resolve_backend_urls()
 DEFAULT_CTX = int(os.environ.get("OLLAMA_WEB_CTX", "32768"))
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 NOTES_FILE = Path(
@@ -128,6 +124,7 @@ ALL_SLASH_COMMANDS = [
     "/forget",
     "/model",
     "/models",
+    "/backend",
     "/note",
     "/allow",
     "/actions",
@@ -542,6 +539,10 @@ def _build_prompt_session(agent: OllamaWebAgent) -> Any | None:
                     for m in cached_models:
                         if m.lower().startswith(rest_low):
                             yield Completion(m, start_position=-len(rest))
+                elif cmd == "/backend":
+                    for opt in ("primary", "fallback", "retry", "colibri", "ollama", "local"):
+                        if opt.startswith(rest_low):
+                            yield Completion(opt, start_position=-len(rest))
                 elif cmd == "/go":
                     for alias in sorted(load_projects(PROJECTS_FILE).keys()):
                         if alias.lower().startswith(rest_low):
@@ -618,6 +619,41 @@ def _print_allowlist(console: Console) -> None:
     )
 
 
+def _print_backend(console: Console, agent: OllamaWebAgent) -> None:
+    st = agent.backend_status()
+    table = Table(title="Inference Backends", show_header=True)
+    table.add_column("Role", style="cyan", no_wrap=True)
+    table.add_column("URL", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Details")
+
+    p_active = " *" if st["active_url"] == st["primary_url"] else ""
+    table.add_row(
+        f"Primary{p_active}",
+        st["primary_url"],
+        "[green]ONLINE[/green]" if st["primary_ok"] else "[red]UNREACHABLE[/red]",
+        st["primary_detail"],
+    )
+    if st["fallback_url"]:
+        fb_active = " *" if st["active_url"] == st["fallback_url"] else ""
+        table.add_row(
+            f"Fallback{fb_active}",
+            st["fallback_url"],
+            "[green]ONLINE[/green]" if st["fallback_ok"] else "[red]UNREACHABLE[/red]",
+            st["fallback_detail"],
+        )
+    else:
+        table.add_row("Fallback", "(disabled)", "[dim]OFF[/dim]", "Enable with --fallback-url or OLLAMA_FALLBACK_URL")
+    if st["active_url"] not in (st["primary_url"], st["fallback_url"]):
+        table.add_row("Active *", st["active_url"], "[cyan]CUSTOM[/cyan]", f"{st['active_kind']} ({st['active_model']})")
+    console.print(table)
+    if st["using_fallback"] and st["failover_reason"]:
+        console.print(f"[yellow]Failover active:[/yellow] {st['failover_reason']}")
+    console.print(
+        "[dim]Commands: /backend primary (retry server) | /backend fallback (use local Ollama) | /backend <url>[/dim]"
+    )
+
+
 def _print_status(console: Console, agent: OllamaWebAgent) -> None:
     ok_ollama, msg_ollama = agent.check_ollama()
     ok_sx, msg_sx = agent.toolbox.check_searxng()
@@ -627,11 +663,21 @@ def _print_status(console: Console, agent: OllamaWebAgent) -> None:
     table.add_column("Status")
     table.add_column("Details")
 
+    backend_badge = (
+        "[yellow]FAILOVER[/yellow]"
+        if (ok_ollama and agent._using_fallback)
+        else "[green]OK[/green]"
+        if ok_ollama
+        else "[red]DOWN[/red]"
+    )
     table.add_row(
-        "Ollama",
-        "[green]OK[/green]" if ok_ollama else "[red]DOWN[/red]",
+        "Backend",
+        backend_badge,
         msg_ollama,
     )
+    if agent.fallback_url and agent.fallback_url != agent.primary_url:
+        fb_info = f"primary={agent.primary_url}, fallback={agent.fallback_url}"
+        table.add_row("Failover Chain", "[cyan]AUTO[/cyan]", fb_info)
     table.add_row(
         "SearXNG",
         "[green]OK[/green]" if ok_sx else "[yellow]OFFLINE (DDG / curl fallback active)[/yellow]"
@@ -673,7 +719,12 @@ def _print_status(console: Console, agent: OllamaWebAgent) -> None:
 def _print_models(console: Console, agent: OllamaWebAgent) -> None:
     models = agent.list_models()
     notes = _load_model_notes()
-    table = Table(title="Installed Ollama Models", show_header=True)
+    title = (
+        f"Colibri Models ({agent.ollama_url})"
+        if agent._detect_backend() == "colibri"
+        else f"Installed Ollama Models ({agent.ollama_url})"
+    )
+    table = Table(title=title, show_header=True)
     table.add_column("Model", style="bold", no_wrap=True)
     table.add_column("Size", justify="right", no_wrap=True)
     table.add_column("Tools", no_wrap=True)
@@ -1274,14 +1325,21 @@ def _repl(
     )
 
     device_badge = "[yellow]CPU-only[/yellow]" if agent.cpu_only else "[green]GPU[/green]"
+    llm_badge = (
+        f"[yellow]{agent.backend_label()}[/yellow]"
+        if agent._using_fallback
+        else f"[green]{agent.backend_label()}[/green]"
+        if ok_ollama
+        else f"[red]{agent.backend_label()} (DOWN)[/red]"
+    )
     console.print(
         Panel.fit(
             f"[bold cyan]Ollama Web & Workspace Agent[/bold cyan]\n"
-            f"Model: [bold]{agent.model}[/bold] ({device_badge}) | Search: {backend_badge} | "
-            f"Think: [bold]{'on' if agent.think else 'off'}[/bold] | Actions: {actions_badge}\n"
-            f"Dir: [bold]{agent.cwd}[/bold] (context: {proj_badge}) | "
+            f"Backend: {llm_badge} | Model: [bold]{agent.model}[/bold] ({device_badge}) | Search: {backend_badge}\n"
+            f"Think: [bold]{'on' if agent.think else 'off'}[/bold] | Actions: {actions_badge} | "
+            f"Dir: [bold]{agent.cwd}[/bold] (context: {proj_badge})\n"
             f"Memory: [bold]{mem_count}[/bold] | Sessions: [bold]{session_count}[/bold]\n"
-            f"[dim]Type your question, or /help (/cd, /image, /paste, /compact, /cpu, /save, /resume, /exit)[/dim]",
+            f"[dim]Type your question, or /help (/backend, /cd, /image, /paste, /compact, /cpu, /save, /resume, /exit)[/dim]",
             border_style="cyan",
         )
     )
@@ -1291,6 +1349,11 @@ def _repl(
 
     if not ok_ollama:
         console.print("[red]Warning:[/red] " + msg_ollama)
+    elif agent._using_fallback:
+        console.print(
+            f"[yellow]Failover:[/yellow] Primary server ({agent.primary_url}) unreachable — "
+            f"using local {agent.backend_label()}. Run [bold]/backend primary[/bold] to retry the server."
+        )
 
     def _warn_if_no_vision() -> None:
         caps = agent.model_capabilities(agent.model)
@@ -1368,6 +1431,7 @@ def _repl(
                     "\n[bold]Models, Search & Safety:[/bold]\n"
                     "  /model <name>            Switch Ollama model\n"
                     "  /models                  List installed models, capabilities & notes\n"
+                    "  /backend [primary|fallback|<url>]  Check or switch backend (Colibri server <-> local Ollama)\n"
                     "  /note <model> <comment>  Set/update the 'Best Used For' note for a model\n"
                     "  /allow [prefix]          View/add pre-approved commands (/allow --remove <prefix>)\n"
                     "  /actions                 Toggle file writes, downloads & command execution on/off\n"
@@ -1937,6 +2001,21 @@ def _repl(
             elif cmd == "/models":
                 _print_models(console, agent)
                 continue
+            elif cmd == "/backend":
+                sub = arg.strip()
+                sub_low = sub.lower()
+                if not sub:
+                    _print_backend(console, agent)
+                elif sub_low in ("primary", "colibri", "retry", "server"):
+                    ok_sw, msg_sw = agent.switch_to_primary()
+                    console.print(f"[green]{msg_sw}[/green]" if ok_sw else f"[yellow]{msg_sw}[/yellow]")
+                elif sub_low in ("fallback", "ollama", "local"):
+                    ok_sw, msg_sw = agent.switch_to_fallback()
+                    console.print(f"[green]{msg_sw}[/green]" if ok_sw else f"[yellow]{msg_sw}[/yellow]")
+                else:
+                    ok_sw, msg_sw = agent.switch_backend_url(sub)
+                    console.print(f"[green]{msg_sw}[/green]" if ok_sw else f"[red]{msg_sw}[/red]")
+                continue
             elif cmd == "/sources":
                 _print_sources(console, agent.last_sources)
                 continue
@@ -2180,8 +2259,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--ollama-url",
-        default=DEFAULT_OLLAMA,
-        help=f"Ollama base URL (default: {DEFAULT_OLLAMA})",
+        default=None,
+        help=f"Primary backend URL (Colibri or Ollama; default: {DEFAULT_OLLAMA})",
+    )
+    parser.add_argument(
+        "--fallback-url",
+        default=None,
+        help=f"Fallback backend URL if primary is unreachable (default: {DEFAULT_FALLBACK or 'none'})",
+    )
+    parser.add_argument(
+        "--no-fallback",
+        action="store_true",
+        help="Disable automatic failover to local Ollama if the primary backend is unreachable.",
     )
     parser.add_argument(
         "--strict-searxng",
@@ -2272,6 +2361,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    effective_fallback = "" if args.no_fallback else args.fallback_url
     if args.remote:
         from .remote import run_remote_server
 
@@ -2280,6 +2370,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.remote_port,
             model=args.model or DEFAULT_MODEL,
             ollama_url=args.ollama_url,
+            fallback_url=effective_fallback,
             searxng_url=args.searxng_url,
             strict_searxng=args.strict_searxng,
             num_ctx=args.ctx,
@@ -2312,6 +2403,7 @@ def main(argv: list[str] | None = None) -> int:
     agent = OllamaWebAgent(
         model=selected_model,
         ollama_url=args.ollama_url,
+        fallback_url=effective_fallback,
         toolbox=toolbox,
         num_ctx=args.ctx,
         think=args.think or args.show_thinking,
@@ -2321,9 +2413,13 @@ def main(argv: list[str] | None = None) -> int:
         cpu_only=args.cpu,
         permission_mode=args.mode,
     )
-    agent.on_notice = lambda text: console.print(f"[dim cyan]{text}[/dim cyan]")
+    if args.plain or args.as_json:
+        agent.on_notice = lambda text: print(f"[notice] {text}", file=sys.stderr)
+    else:
+        agent.on_notice = lambda text: console.print(f"[dim cyan]{text}[/dim cyan]")
     agent.router = ModelRouter(agent, default_model=selected_model, pinned=args.model is not None, mode=args.router)
     if args.uncensored:
+        agent.ensure_backend()
         unc = agent.router.uncensored_model()
         if unc:
             agent.set_model(unc)
@@ -2349,6 +2445,7 @@ def main(argv: list[str] | None = None) -> int:
         cli_images = encoded
 
     if args.prompt:
+        agent.ensure_backend()
         if args.resume is not None:
             loaded = session_store.load(args.resume)
             if loaded:

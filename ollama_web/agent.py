@@ -797,11 +797,81 @@ class TurnResult:
     cancelled: bool = False
 
 
-DEFAULT_BACKEND_URL = (
-    os.environ.get("COLIBRI_URL")
-    or os.environ.get("OLLAMA_HOST")
-    or "http://127.0.0.1:8000"
-)
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+DEFAULT_COLIBRI_URL = "http://127.0.0.1:8000"
+
+
+def normalize_backend_url(url: str | None) -> str:
+    """Normalize a backend URL (ensure scheme, strip trailing slash)."""
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    if "://" not in u:
+        u = "http://" + u
+    return u
+
+
+def resolve_backend_urls(
+    ollama_url: str | None = None,
+    fallback_url: str | None = None,
+) -> tuple[str, str]:
+    """Resolve (primary_url, fallback_url) from explicit args and environment variables.
+
+    Priority for primary: explicit ollama_url -> COLIBRI_URL -> OLLAMA_HOST -> http://127.0.0.1:8000.
+    Priority for fallback: explicit fallback_url (pass '' or 'none' to disable) -> OLLAMA_FALLBACK_URL
+    -> OLLAMA_HOST (if different from primary) -> http://127.0.0.1:11434 (if different from primary).
+    """
+    primary = normalize_backend_url(
+        ollama_url
+        or os.environ.get("COLIBRI_URL")
+        or os.environ.get("OLLAMA_HOST")
+        or DEFAULT_COLIBRI_URL
+    )
+    if fallback_url is not None:
+        raw_fb = fallback_url.strip()
+        if raw_fb.lower() in ("", "none", "off", "false", "0"):
+            return primary, ""
+        fb = normalize_backend_url(raw_fb)
+        return primary, ("" if fb == primary else fb)
+
+    env_fb = os.environ.get("OLLAMA_FALLBACK_URL")
+    if env_fb is not None:
+        raw_fb = env_fb.strip()
+        if raw_fb.lower() in ("", "none", "off", "false", "0"):
+            return primary, ""
+        fb = normalize_backend_url(raw_fb)
+        return primary, ("" if fb == primary else fb)
+
+    fb = normalize_backend_url(os.environ.get("OLLAMA_HOST") or DEFAULT_OLLAMA_URL)
+    if fb == primary:
+        fb = DEFAULT_OLLAMA_URL if primary != DEFAULT_OLLAMA_URL else ""
+    return primary, fb
+
+
+def _is_failover_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates the backend server is unreachable or down."""
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+        ),
+    ):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        for code in ("502", "503", "504"):
+            if f"HTTP {code}" in msg:
+                return True
+    return False
+
+
+DEFAULT_BACKEND_URL = resolve_backend_urls()[0]
 
 
 class OllamaWebAgent:
@@ -810,7 +880,8 @@ class OllamaWebAgent:
     def __init__(
         self,
         model: str = "auto",
-        ollama_url: str = DEFAULT_BACKEND_URL,
+        ollama_url: str | None = None,
+        fallback_url: str | None = None,
         toolbox: WebToolbox | None = None,
         num_ctx: int = 32768,
         think: bool = False,
@@ -823,9 +894,16 @@ class OllamaWebAgent:
         permission_mode: str = "ask",
         remote_mode: bool = False,
     ) -> None:
+        primary, fallback = resolve_backend_urls(ollama_url=ollama_url, fallback_url=fallback_url)
         self.model = model
-        self.ollama_url = ollama_url.rstrip("/")
+        self._requested_model = model
+        self.primary_url = primary
+        self.fallback_url = fallback
+        self.ollama_url = primary
         self._backend_kind: str | None = None
+        self._using_fallback: bool = False
+        self._failover_reason: str = ""
+        self._fallback_model: str = ""
         self._colibri_active_model: str = ""
         self._colibri_modalities: list[str] = ["text"]
         self.toolbox = toolbox or WebToolbox()
@@ -968,62 +1046,347 @@ class OllamaWebAgent:
             "turns": self.session_turns,
         }
 
-    def _detect_backend(self, force: bool = False) -> str:
-        """Return 'colibri' (OpenAI-compatible /v1 API) or 'ollama' (/api/chat)."""
-        if self._backend_kind and not force:
-            return self._backend_kind
+    def _colibri_headers(self, accept_sse: bool = False) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if accept_sse:
+            headers["Accept"] = "text/event-stream"
+        api_key = os.environ.get("COLI_API_KEY", "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    def _probe_url(self, url: str, timeout: float = 2.0) -> tuple[bool, str, dict[str, Any]]:
+        """Probe a backend URL quickly. Returns (ok, kind_or_error, info)."""
+        target = normalize_backend_url(url)
+        if not target:
+            return False, "No URL configured", {}
+        probe_order = ("ollama", "colibri") if ":11434" in target else ("colibri", "ollama")
+        last_err = "no response"
         try:
-            with local_client(timeout=3.0) as client:
-                # Probe Colibri / OpenAI-compatible /v1/models first (or /api/version if on :11434)
-                if ":11434" in self.ollama_url:
-                    r = client.get(f"{self.ollama_url}/api/version")
-                    if r.status_code == 200:
-                        self._backend_kind = "ollama"
-                        return "ollama"
-                r = client.get(f"{self.ollama_url}/v1/models")
-                if r.status_code == 200:
-                    data = r.json().get("data") or []
-                    if data and isinstance(data[0], dict):
-                        self._colibri_active_model = str(data[0].get("id") or "")
-                        mods = data[0].get("input_modalities") or ["text"]
-                        self._colibri_modalities = [str(x) for x in mods]
-                        if self.model in ("", "auto"):
-                            self.model = self._colibri_active_model
-                    self._backend_kind = "colibri"
-                    return "colibri"
-                r = client.get(f"{self.ollama_url}/api/version")
-                if r.status_code == 200:
-                    self._backend_kind = "ollama"
-                    return "ollama"
+            with local_client(timeout=httpx.Timeout(timeout, connect=min(timeout, 1.5))) as client:
+                for kind in probe_order:
+                    if kind == "colibri":
+                        r = client.get(f"{target}/v1/models", headers=self._colibri_headers())
+                        if r.status_code == 200:
+                            data = r.json().get("data") or []
+                            active_model = ""
+                            modalities = ["text"]
+                            if data and isinstance(data[0], dict):
+                                active_model = str(data[0].get("id") or "")
+                                mods = data[0].get("input_modalities") or ["text"]
+                                modalities = [str(x) for x in mods]
+                            arch = "colibri"
+                            try:
+                                hr = client.get(f"{target}/health", headers=self._colibri_headers())
+                                if hr.status_code == 200 and hr.headers.get("content-type", "").startswith("application/json"):
+                                    arch = str(hr.json().get("arch") or "colibri")
+                            except Exception:
+                                pass
+                            return True, "colibri", {
+                                "active_model": active_model,
+                                "modalities": modalities,
+                                "arch": arch,
+                            }
+                        if r.status_code in (401, 403):
+                            last_err = f"HTTP {r.status_code} (check COLI_API_KEY)"
+                        else:
+                            last_err = f"HTTP {r.status_code}"
+                    else:
+                        r = client.get(f"{target}/api/version")
+                        if r.status_code == 200:
+                            ver = str(r.json().get("version", "unknown"))
+                            return True, "ollama", {"version": ver}
+                        last_err = f"HTTP {r.status_code}"
+        except Exception as exc:
+            last_err = str(exc) or type(exc).__name__
+        return False, last_err, {}
+
+    def _resolve_ollama_model(self, url: str | None = None) -> str:
+        """Pick an installed local Ollama model when failing over or starting with model='auto'."""
+        target_url = normalize_backend_url(url or self.ollama_url)
+        installed: list[str] = []
+        try:
+            with local_client(timeout=5.0) as client:
+                resp = client.get(f"{target_url}/api/tags")
+                if resp.status_code == 200:
+                    installed = [
+                        str(m.get("name") or "")
+                        for m in (resp.json().get("models") or [])
+                        if m.get("name")
+                    ]
         except Exception:
             pass
+
+        if installed:
+            for cand in (self._requested_model, self.model, self._fallback_model):
+                if cand and cand != "auto" and cand in installed:
+                    return cand
+            try:
+                cfg_path = PROJECT_ROOT / "routing.json"
+                if cfg_path.exists():
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    cfg_default = str(cfg.get("default") or "").strip()
+                    if cfg_default and cfg_default in installed:
+                        return cfg_default
+            except Exception:
+                pass
+            for pref in ("qwen3.5:4b", "gemma4:12b", "qwen2.5-coder:7b", "qwen3.5:2b"):
+                if pref in installed:
+                    return pref
+            return installed[0]
+
+        if self._fallback_model:
+            return self._fallback_model
+        if self._requested_model and self._requested_model != "auto":
+            return self._requested_model
+        if self.model and self.model != "auto":
+            return self.model
+        return "qwen3.5:4b"
+
+    def _notify_router_backend_change(self, new_default: str | None = None) -> None:
+        router = getattr(self, "router", None)
+        if router is not None and hasattr(router, "invalidate_cache"):
+            router.invalidate_cache(default_model=new_default)
+
+    def _activate_backend(
+        self,
+        url: str,
+        kind: str,
+        info: dict[str, Any],
+        *,
+        using_fallback: bool,
+        reason: str = "",
+        announce: bool = False,
+    ) -> None:
+        prev_url = self.ollama_url
+        prev_kind = self._backend_kind
+        self.ollama_url = normalize_backend_url(url)
+        self._backend_kind = kind
+        self._using_fallback = using_fallback
+        self._failover_reason = reason if using_fallback else ""
+
+        if kind == "colibri":
+            self._colibri_active_model = str(info.get("active_model") or "")
+            self._colibri_modalities = list(info.get("modalities") or ["text"])
+            if self._colibri_active_model:
+                self.model = self._colibri_active_model
+        else:
+            self._colibri_active_model = ""
+            self._colibri_modalities = ["text"]
+            self.model = self._resolve_ollama_model(self.ollama_url)
+            self._fallback_model = self.model
+
+        if prev_url != self.ollama_url or prev_kind != kind:
+            self.last_prompt_tokens = 0
+            self._notify_router_backend_change(new_default=self.model)
+
+        if announce and self.on_notice:
+            label = "Colibri" if kind == "colibri" else "Ollama"
+            if using_fallback:
+                short_reason = (reason or "unreachable").splitlines()[0][:120]
+                self.on_notice(
+                    f"Primary server ({self.primary_url}) unavailable ({short_reason}) — "
+                    f"failed over to local {label} at {self.ollama_url} (model: {self.model}). "
+                    "Use /backend primary to retry later."
+                )
+            else:
+                self.on_notice(f"Connected to {label} at {self.ollama_url} (model: {self.model}).")
+
+    def _try_failover(self, reason: str, announce: bool = True) -> bool:
+        """Attempt to fail over to self.fallback_url. Returns True if fallback is now active."""
+        if not self.fallback_url or self.ollama_url == self.fallback_url:
+            return False
+        ok, kind_or_err, info = self._probe_url(self.fallback_url, timeout=2.5)
+        if not ok:
+            return False
+        self._activate_backend(
+            self.fallback_url,
+            kind_or_err,
+            info,
+            using_fallback=True,
+            reason=reason,
+            announce=announce,
+        )
+        return True
+
+    def _detect_backend(self, force: bool = False, allow_failover: bool = True) -> str:
+        """Return 'colibri' (OpenAI-compatible /v1 API) or 'ollama' (/api/chat), failing over if needed."""
+        if self._backend_kind and not force:
+            return self._backend_kind
+
+        ok, kind_or_err, info = self._probe_url(self.ollama_url, timeout=2.5)
+        if ok:
+            self._activate_backend(
+                self.ollama_url,
+                kind_or_err,
+                info,
+                using_fallback=(self._using_fallback and self.ollama_url == self.fallback_url),
+                reason=self._failover_reason,
+                announce=False,
+            )
+            return kind_or_err
+
+        if allow_failover and self.fallback_url and self.ollama_url != self.fallback_url:
+            if self._try_failover(reason=kind_or_err, announce=True):
+                return self._backend_kind or "ollama"
+
         return "ollama" if ":11434" in self.ollama_url else "colibri"
 
+    def ensure_backend(self) -> str:
+        """Resolve the active backend (with automatic failover if primary is unreachable)."""
+        return self._detect_backend(force=False, allow_failover=True)
+
+    def backend_label(self) -> str:
+        """Short human label for banners/status, e.g. 'Colibri (192.168.200.121:8000)'."""
+        kind = self._backend_kind or ("ollama" if ":11434" in self.ollama_url else "colibri")
+        name = "Colibri" if kind == "colibri" else "Ollama"
+        host = self.ollama_url.replace("http://", "").replace("https://", "")
+        suffix = " (failover)" if self._using_fallback else ""
+        return f"{name} ({host}){suffix}"
+
+    def switch_to_primary(self) -> tuple[bool, str]:
+        """Probe self.primary_url and switch back to it if reachable."""
+        ok, kind_or_err, info = self._probe_url(self.primary_url, timeout=3.0)
+        if not ok:
+            return False, f"Primary backend at {self.primary_url} is unreachable: {kind_or_err}"
+        self._activate_backend(
+            self.primary_url,
+            kind_or_err,
+            info,
+            using_fallback=False,
+            announce=False,
+        )
+        label = "Colibri" if kind_or_err == "colibri" else "Ollama"
+        return True, f"Switched to {label} at {self.ollama_url} (model: {self.model})"
+
+    def switch_to_fallback(self) -> tuple[bool, str]:
+        """Probe self.fallback_url and switch to it if reachable."""
+        if not self.fallback_url:
+            return False, "No fallback backend is configured."
+        ok, kind_or_err, info = self._probe_url(self.fallback_url, timeout=3.0)
+        if not ok:
+            return False, f"Fallback backend at {self.fallback_url} is unreachable: {kind_or_err}"
+        self._activate_backend(
+            self.fallback_url,
+            kind_or_err,
+            info,
+            using_fallback=True,
+            reason="manual switch",
+            announce=False,
+        )
+        label = "Colibri" if kind_or_err == "colibri" else "Ollama"
+        return True, f"Switched to local {label} at {self.ollama_url} (model: {self.model})"
+
+    def switch_backend_url(self, url: str) -> tuple[bool, str]:
+        """Probe and switch to an explicit backend URL."""
+        target = normalize_backend_url(url)
+        if not target:
+            return False, "Backend URL cannot be empty."
+        ok, kind_or_err, info = self._probe_url(target, timeout=3.0)
+        if not ok:
+            return False, f"Backend at {target} is unreachable: {kind_or_err}"
+        is_fb = bool(self.fallback_url and target == self.fallback_url and target != self.primary_url)
+        self._activate_backend(
+            target,
+            kind_or_err,
+            info,
+            using_fallback=is_fb,
+            reason="manual switch" if is_fb else "",
+            announce=False,
+        )
+        label = "Colibri" if kind_or_err == "colibri" else "Ollama"
+        return True, f"Switched to {label} at {self.ollama_url} (model: {self.model})"
+
+    def backend_status(self) -> dict[str, Any]:
+        """Probe primary and fallback URLs and return structured backend status."""
+        p_ok, p_info_str, p_meta = self._probe_url(self.primary_url, timeout=2.0)
+        fb_ok = False
+        fb_info_str = "not configured"
+        fb_meta: dict[str, Any] = {}
+        if self.fallback_url:
+            fb_ok, fb_info_str, fb_meta = self._probe_url(self.fallback_url, timeout=2.0)
+        return {
+            "active_url": self.ollama_url,
+            "active_kind": self._backend_kind or ("ollama" if ":11434" in self.ollama_url else "colibri"),
+            "active_model": self.model,
+            "using_fallback": self._using_fallback,
+            "failover_reason": self._failover_reason,
+            "primary_url": self.primary_url,
+            "primary_ok": p_ok,
+            "primary_detail": (
+                f"{'Colibri' if p_info_str == 'colibri' else 'Ollama'}"
+                + (f" ({p_meta.get('active_model')})" if p_meta.get("active_model") else "")
+                + (f" {p_meta.get('version')}" if p_meta.get("version") else "")
+                if p_ok
+                else p_info_str
+            ),
+            "fallback_url": self.fallback_url,
+            "fallback_ok": fb_ok,
+            "fallback_detail": (
+                f"{'Colibri' if fb_info_str == 'colibri' else 'Ollama'}"
+                + (f" ({fb_meta.get('active_model')})" if fb_meta.get("active_model") else "")
+                + (f" {fb_meta.get('version')}" if fb_meta.get("version") else "")
+                if fb_ok
+                else fb_info_str
+            ),
+        }
+
     def check_ollama(self) -> tuple[bool, str]:
-        try:
-            with local_client(timeout=4.0) as client:
-                kind = self._detect_backend(force=True)
-                if kind == "colibri":
-                    resp = client.get(f"{self.ollama_url}/health")
-                    resp.raise_for_status()
-                    h = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                    arch = h.get("arch") or "colibri"
+        ok, kind_or_err, info = self._probe_url(self.ollama_url, timeout=2.5)
+        if ok:
+            self._activate_backend(
+                self.ollama_url,
+                kind_or_err,
+                info,
+                using_fallback=(self._using_fallback and self.ollama_url == self.fallback_url),
+                reason=self._failover_reason,
+                announce=False,
+            )
+            if kind_or_err == "colibri":
+                arch = info.get("arch") or "colibri"
+                model_id = self._colibri_active_model or self.model or "ready"
+                return True, f"Colibri ({model_id}, {arch}) at {self.ollama_url}"
+            ver = info.get("version", "unknown")
+            fb_note = (
+                f" (failover: {self.primary_url} unreachable)"
+                if self._using_fallback and self.primary_url != self.ollama_url
+                else ""
+            )
+            return True, f"Ollama {ver} at {self.ollama_url}{fb_note}"
+
+        primary_err = kind_or_err
+        if self.fallback_url and self.ollama_url != self.fallback_url:
+            fb_ok, fb_kind_or_err, fb_info = self._probe_url(self.fallback_url, timeout=2.5)
+            if fb_ok:
+                self._activate_backend(
+                    self.fallback_url,
+                    fb_kind_or_err,
+                    fb_info,
+                    using_fallback=True,
+                    reason=primary_err,
+                    announce=False,
+                )
+                if fb_kind_or_err == "colibri":
+                    arch = fb_info.get("arch") or "colibri"
                     model_id = self._colibri_active_model or self.model or "ready"
-                    return True, f"Colibri ({model_id}, {arch}) at {self.ollama_url}"
-                resp = client.get(f"{self.ollama_url}/api/version")
-                resp.raise_for_status()
-                ver = resp.json().get("version", "unknown")
-                return True, f"Ollama {ver} at {self.ollama_url}"
-        except Exception as exc:
-            label = "Ollama" if ":11434" in self.ollama_url else "Colibri"
-            return False, f"{label} unreachable at {self.ollama_url}: {exc}"
+                    return True, f"Colibri ({model_id}, {arch}) at {self.ollama_url} (failover: {self.primary_url} unreachable)"
+                ver = fb_info.get("version", "unknown")
+                return True, f"Ollama {ver} at {self.ollama_url} (failover: {self.primary_url} unreachable)"
+            return (
+                False,
+                f"Primary ({self.primary_url}) unreachable: {primary_err}; "
+                f"fallback ({self.fallback_url}) unreachable: {fb_kind_or_err}",
+            )
+
+        label = "Ollama" if ":11434" in self.ollama_url else "Colibri"
+        return False, f"{label} unreachable at {self.ollama_url}: {primary_err}"
 
     def loaded_models(self) -> list[dict[str, Any]]:
         """Return currently loaded models from Colibri (/v1/models) or Ollama (/api/ps)."""
         try:
             with local_client(timeout=5.0) as client:
                 if self._detect_backend() == "colibri":
-                    resp = client.get(f"{self.ollama_url}/v1/models")
+                    resp = client.get(f"{self.ollama_url}/v1/models", headers=self._colibri_headers())
                     if resp.status_code == 200:
                         data = resp.json().get("data") or []
                         return [{"name": d.get("id", ""), "model": d.get("id", "")} for d in data if isinstance(d, dict)]
@@ -1060,66 +1423,77 @@ class OllamaWebAgent:
                     pass
         return unloaded
 
-    def list_models(self) -> list[dict[str, Any]]:
+    def list_models(self, _retried_failover: bool = False) -> list[dict[str, Any]]:
         """List available models with capability flags (Colibri /v1/models or Ollama /api/tags)."""
-        with local_client(timeout=10.0) as client:
-            if self._detect_backend() == "colibri":
-                resp = client.get(f"{self.ollama_url}/v1/models")
+        kind = self._detect_backend()
+        try:
+            with local_client(timeout=10.0) as client:
+                if kind == "colibri":
+                    resp = client.get(f"{self.ollama_url}/v1/models", headers=self._colibri_headers())
+                    resp.raise_for_status()
+                    data = resp.json().get("data") or []
+                    enriched: list[dict[str, Any]] = []
+                    for m in data:
+                        if not isinstance(m, dict):
+                            continue
+                        name = str(m.get("id") or "")
+                        mods = [str(x).lower() for x in (m.get("input_modalities") or ["text"])]
+                        has_vision = any(v in mods for v in ("image", "vision", "images"))
+                        caps = ["tools", "thinking"] + (["vision"] if has_vision else [])
+                        enriched.append(
+                            {
+                                "name": name,
+                                "size_gb": 0.0,
+                                "capabilities": caps,
+                                "supports_tools": True,
+                                "supports_thinking": True,
+                                "supports_vision": has_vision,
+                            }
+                        )
+                    if enriched:
+                        self._colibri_active_model = enriched[0]["name"]
+                        if self.model in ("", "auto"):
+                            self.model = self._colibri_active_model
+                    return enriched
+
+                resp = client.get(f"{self.ollama_url}/api/tags")
                 resp.raise_for_status()
-                data = resp.json().get("data") or []
-                enriched: list[dict[str, Any]] = []
-                for m in data:
-                    if not isinstance(m, dict):
-                        continue
-                    name = str(m.get("id") or "")
-                    mods = [str(x).lower() for x in (m.get("input_modalities") or ["text"])]
-                    has_vision = any(v in mods for v in ("image", "vision", "images"))
-                    caps = ["tools", "thinking"] + (["vision"] if has_vision else [])
+                models = resp.json().get("models", [])
+                enriched = []
+                for m in models:
+                    name = m.get("name", "")
+                    size_gb = round((m.get("size") or 0) / (1024**3), 1)
+                    caps: list[str] = []
+                    try:
+                        show_resp = client.post(
+                            f"{self.ollama_url}/api/show",
+                            json={"name": name},
+                            timeout=5.0,
+                        )
+                        if show_resp.status_code == 200:
+                            caps = show_resp.json().get("capabilities", []) or []
+                    except Exception:
+                        pass
                     enriched.append(
                         {
                             "name": name,
-                            "size_gb": 0.0,
+                            "size_gb": size_gb,
                             "capabilities": caps,
-                            "supports_tools": True,
-                            "supports_thinking": True,
-                            "supports_vision": has_vision,
+                            "supports_tools": "tools" in caps,
+                            "supports_thinking": "thinking" in caps,
+                            "supports_vision": "vision" in caps,
                         }
                     )
-                if enriched:
-                    self._colibri_active_model = enriched[0]["name"]
-                    if self.model in ("", "auto"):
-                        self.model = self._colibri_active_model
                 return enriched
-
-            resp = client.get(f"{self.ollama_url}/api/tags")
-            resp.raise_for_status()
-            models = resp.json().get("models", [])
-            enriched = []
-            for m in models:
-                name = m.get("name", "")
-                size_gb = round((m.get("size") or 0) / (1024**3), 1)
-                caps: list[str] = []
-                try:
-                    show_resp = client.post(
-                        f"{self.ollama_url}/api/show",
-                        json={"name": name},
-                        timeout=5.0,
-                    )
-                    if show_resp.status_code == 200:
-                        caps = show_resp.json().get("capabilities", []) or []
-                except Exception:
-                    pass
-                enriched.append(
-                    {
-                        "name": name,
-                        "size_gb": size_gb,
-                        "capabilities": caps,
-                        "supports_tools": "tools" in caps,
-                        "supports_thinking": "thinking" in caps,
-                        "supports_vision": "vision" in caps,
-                    }
-                )
-            return enriched
+        except Exception as exc:
+            if (
+                not _retried_failover
+                and not self._using_fallback
+                and _is_failover_error(exc)
+                and self._try_failover(str(exc), announce=True)
+            ):
+                return self.list_models(_retried_failover=True)
+            raise
 
     def model_capabilities(self, model_name: str | None = None) -> list[str]:
         if self._detect_backend() == "colibri":
@@ -1257,12 +1631,9 @@ class OllamaWebAgent:
         if cancel_event and cancel_event.is_set():
             return {"role": "assistant", "content": ""}, 0, 0, 0.0
 
-        headers: dict[str, str] = {"Accept": "text/event-stream"}
-        api_key = os.environ.get("COLI_API_KEY", "").strip()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        headers = self._colibri_headers(accept_sse=True)
 
-        client = local_client(timeout=httpx.Timeout(600.0, connect=10.0))
+        client = local_client(timeout=httpx.Timeout(600.0, connect=3.0))
         with self._active_client_lock:
             self._active_client = client
         try:
@@ -1398,16 +1769,46 @@ class OllamaWebAgent:
         keep_alive: int | str | None = None,
         model_override: str | None = None,
         cancel_event: threading.Event | None = None,
+        _retried_failover: bool = False,
     ) -> tuple[dict[str, Any], int, int, float]:
-        if self._detect_backend() == "colibri":
-            return self._call_openai_compat(
-                messages_override=messages_override,
-                include_tools=include_tools,
-                on_token=on_token,
-                think_override=think_override,
-                model_override=model_override,
-                cancel_event=cancel_event,
-            )
+        kind = self._detect_backend()
+        if kind == "colibri":
+            try:
+                return self._call_openai_compat(
+                    messages_override=messages_override,
+                    include_tools=include_tools,
+                    on_token=on_token,
+                    think_override=think_override,
+                    model_override=model_override,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                if (
+                    not _retried_failover
+                    and not (cancel_event and cancel_event.is_set())
+                    and not self._using_fallback
+                    and _is_failover_error(exc)
+                    and self._try_failover(str(exc), announce=True)
+                ):
+                    retry_model = model_override
+                    if retry_model and retry_model not in self._installed_model_names():
+                        retry_model = None
+                    return self._call_ollama(
+                        messages_override=messages_override,
+                        include_tools=include_tools,
+                        on_token=on_token,
+                        think_override=think_override,
+                        keep_alive=keep_alive,
+                        model_override=retry_model,
+                        cancel_event=cancel_event,
+                        _retried_failover=True,
+                    )
+                raise
+
+        if self.model in ("", "auto"):
+            self.model = self._resolve_ollama_model()
+            self._fallback_model = self.model
+
         options: dict[str, Any] = {
             "num_ctx": self.num_ctx,
             "temperature": self.temperature,
@@ -1445,7 +1846,7 @@ class OllamaWebAgent:
         if cancel_event and cancel_event.is_set():
             return {"role": "assistant", "content": ""}, 0, 0, 0.0
 
-        client = local_client(timeout=httpx.Timeout(300.0, connect=10.0))
+        client = local_client(timeout=httpx.Timeout(300.0, connect=3.0))
         with self._active_client_lock:
             self._active_client = client
         try:
@@ -1477,8 +1878,27 @@ class OllamaWebAgent:
                         eval_tokens = int(chunk.get("eval_count") or 0)
                         eval_ns = int(chunk.get("eval_duration") or 0)
                         eval_seconds = eval_ns / 1e9 if eval_ns > 0 else 0.0
-        except Exception:
+        except Exception as exc:
             if not (cancel_event and cancel_event.is_set()):
+                if (
+                    not _retried_failover
+                    and not self._using_fallback
+                    and _is_failover_error(exc)
+                    and self._try_failover(str(exc), announce=True)
+                ):
+                    retry_model = model_override
+                    if retry_model and retry_model not in self._installed_model_names():
+                        retry_model = None
+                    return self._call_ollama(
+                        messages_override=messages_override,
+                        include_tools=include_tools,
+                        on_token=on_token,
+                        think_override=think_override,
+                        keep_alive=keep_alive,
+                        model_override=retry_model,
+                        cancel_event=cancel_event,
+                        _retried_failover=True,
+                    )
                 raise
         finally:
             with self._active_client_lock:
@@ -1568,6 +1988,8 @@ class OllamaWebAgent:
     def set_model(self, name: str) -> list[str]:
         """Switch model between turns. Images in history are replaced by a note if the new model can't see them."""
         self.model = name
+        if self._backend_kind == "ollama" and name and name != "auto":
+            self._fallback_model = name
         caps = self.model_capabilities(name)
         if "vision" not in caps:
             for m in self.messages:

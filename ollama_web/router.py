@@ -134,6 +134,14 @@ class ModelRouter:
         self._caps: dict[str, list[str]] = {}
 
     # ------------------------------------------------------------ model facts (cached)
+    def invalidate_cache(self, default_model: str | None = None) -> None:
+        """Clear cached model/capability facts (e.g. after failing over between Colibri and Ollama)."""
+        self._installed = None
+        self._caps.clear()
+        if default_model and (self.default_model in ("", "auto") or default_model != self.default_model):
+            if not self.config.get("default") or self.default_model in ("", "auto"):
+                self.default_model = default_model
+
     def installed(self) -> list[str]:
         if self._installed is None:
             self._installed = self.agent._installed_model_names()

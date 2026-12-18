@@ -39,7 +39,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSoc
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from .agent import OllamaWebAgent, ToolEvent
+from .agent import OllamaWebAgent, ToolEvent, resolve_backend_urls
 from .agentic import (
     EDIT_TOOLS,
     PROJECT_ROOT,
@@ -665,11 +665,8 @@ class RemoteSessionManager:
         self,
         *,
         default_model: str = "auto",
-        ollama_url: str = (
-            os.environ.get("COLIBRI_URL")
-            or os.environ.get("OLLAMA_HOST")
-            or "http://127.0.0.1:8000"
-        ),
+        ollama_url: str | None = None,
+        fallback_url: str | None = None,
         searxng_url: str = "http://127.0.0.1:8888",
         strict_searxng: bool = False,
         num_ctx: int = 32768,
@@ -682,8 +679,10 @@ class RemoteSessionManager:
         memory_file: Path = MEMORY_FILE,
         projects_file: Path = PROJECTS_FILE,
     ) -> None:
+        primary, fallback = resolve_backend_urls(ollama_url=ollama_url, fallback_url=fallback_url)
         self.default_model = default_model
-        self.ollama_url = ollama_url
+        self.ollama_url = primary
+        self.fallback_url = fallback
         self.searxng_url = searxng_url
         self.strict_searxng = strict_searxng
         self.num_ctx = num_ctx
@@ -721,6 +720,7 @@ class RemoteSessionManager:
         return OllamaWebAgent(
             model=model or self.default_model,
             ollama_url=self.ollama_url,
+            fallback_url=self.fallback_url,
             toolbox=toolbox,
             num_ctx=self.num_ctx,
             think=think,
@@ -985,6 +985,30 @@ class RemoteSessionManager:
             self.update_session_settings(rs, think=val)
             return {"ok": True, "text": f"Thinking mode: `{'on' if val else 'off'}`."}
 
+        if cmd == "/backend":
+            sub = arg.strip()
+            sub_low = sub.lower()
+            if not sub:
+                st = rs.agent.backend_status()
+                lines = [
+                    f"- **Active:** `{st['active_url']}` ({st['active_kind']}, model: `{st['active_model']}`)"
+                    + (" [failover]" if st["using_fallback"] else ""),
+                    f"- **Primary:** `{st['primary_url']}` — {'ONLINE' if st['primary_ok'] else 'UNREACHABLE'} ({st['primary_detail']})",
+                ]
+                if st["fallback_url"]:
+                    lines.append(
+                        f"- **Fallback:** `{st['fallback_url']}` — {'ONLINE' if st['fallback_ok'] else 'UNREACHABLE'} ({st['fallback_detail']})"
+                    )
+                return {"ok": True, "text": "\n".join(lines)}
+            if sub_low in ("primary", "colibri", "retry", "server"):
+                ok_sw, msg_sw = rs.agent.switch_to_primary()
+                return {"ok": ok_sw, "text": msg_sw}
+            if sub_low in ("fallback", "ollama", "local"):
+                ok_sw, msg_sw = rs.agent.switch_to_fallback()
+                return {"ok": ok_sw, "text": msg_sw}
+            ok_sw, msg_sw = rs.agent.switch_backend_url(sub)
+            return {"ok": ok_sw, "text": msg_sw}
+
         if cmd == "/status":
             ok_ol, ol_msg = rs.agent.check_ollama()
             gpu = get_gpu_status()
@@ -998,7 +1022,7 @@ class RemoteSessionManager:
                 gpu_line = str(gpu or "No GPU info").strip()
             text = (
                 f"- **Host:** `{socket.gethostname()}`\n"
-                f"- **Ollama:** {'OK' if ok_ol else 'ERR'} — {ol_msg}\n"
+                f"- **Backend:** {'OK' if ok_ol else 'ERR'} — {ol_msg}\n"
                 f"- **GPU:** {gpu_line}\n"
                 f"- **Model:** `{rs.agent.model}` (think: `{'on' if rs.agent.think else 'off'}`)\n"
                 f"- **Mode:** `{rs.agent.policy.mode}`\n"
@@ -1608,11 +1632,8 @@ def run_remote_server(
     host: str = "127.0.0.1",
     port: int = DEFAULT_REMOTE_PORT,
     model: str = "auto",
-    ollama_url: str = (
-        os.environ.get("COLIBRI_URL")
-        or os.environ.get("OLLAMA_HOST")
-        or "http://127.0.0.1:8000"
-    ),
+    ollama_url: str | None = None,
+    fallback_url: str | None = None,
     searxng_url: str = "http://127.0.0.1:8888",
     strict_searxng: bool = False,
     num_ctx: int = 32768,
@@ -1637,6 +1658,7 @@ def run_remote_server(
     manager = RemoteSessionManager(
         default_model=model,
         ollama_url=ollama_url,
+        fallback_url=fallback_url,
         searxng_url=searxng_url,
         strict_searxng=strict_searxng,
         num_ctx=num_ctx,
@@ -1678,7 +1700,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-m", "--model", default=os.environ.get("OLLAMA_WEB_MODEL", "auto"))
     parser.add_argument(
         "--ollama-url",
-        default=os.environ.get("COLIBRI_URL") or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:8000",
+        default=None,
+        help="Primary backend URL (Colibri or Ollama; defaults to COLIBRI_URL / OLLAMA_HOST / http://127.0.0.1:8000).",
+    )
+    parser.add_argument(
+        "--fallback-url",
+        default=None,
+        help="Fallback backend URL if primary is unreachable (defaults to OLLAMA_FALLBACK_URL / http://127.0.0.1:11434).",
+    )
+    parser.add_argument(
+        "--no-fallback",
+        action="store_true",
+        help="Disable automatic failover to local Ollama.",
     )
     parser.add_argument("--searxng-url", default=os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888"))
     parser.add_argument("--strict-searxng", action="store_true")
@@ -1719,6 +1752,7 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         model=args.model,
         ollama_url=args.ollama_url,
+        fallback_url="" if args.no_fallback else args.fallback_url,
         searxng_url=args.searxng_url,
         strict_searxng=args.strict_searxng,
         num_ctx=args.ctx,

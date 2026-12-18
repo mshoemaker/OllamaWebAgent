@@ -114,6 +114,7 @@ ollama-web --status
 
 ### Models, Search & Safety
 - `/model <name>` / `/models` / `/note <model> <comment>` — switch models and edit "Best Used For" notes
+- `/backend [primary|fallback|<url>]` — inspect or switch inference backends (auto-fails over from `COLIBRI_URL` to local Ollama `http://127.0.0.1:11434` at startup or mid-session; override with `--fallback-url` / `--no-fallback` or `OLLAMA_FALLBACK_URL`)
 - `/allow [prefix]` / `/allow --remove <prefix>` — manage pre-approved commands ([approved_commands.json](file:///D:/Sandbox/OllamaWebAgent/approved_commands.json))
 - `/actions` — toggle file writes, downloads, and shell commands on/off
 - `/gpu` / `/cpu` / `/unload` / `/jobs` / `/tail` / `/kill` — check GPU VRAM, toggle CPU-only mode (`num_gpu=0`, 0 MiB VRAM), evict Ollama VRAM on demand, and monitor/stop background GPU/render jobs
