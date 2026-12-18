@@ -80,16 +80,23 @@ def test_sensitive_paths_and_plan_mode_security() -> None:
     # Plan mode blocks every approval-required tool AND save_memory
     mgr = _make_manager(tmp, default_mode="plan")
     rs = mgr.create_session(name="plan-test")
-    for tname, targs in [
+    plan_cases = [
         ("write_file", {"path": "x.txt", "content": "hi"}),
         ("run_command", {"command": "echo hi"}),
         ("ask_claude", {"prompt": "hi"}),
         ("ask_antigravity", {"prompt": "hi"}),
         ("generate_image", {"prompt": "cat"}),
         ("save_memory", {"fact": "secret"}),
-    ]:
+    ]
+    rs.agent.lean = False  # the full tool set: every tool reaches the plan-mode policy
+    for tname, targs in plan_cases:
         out, _ = rs.agent._execute_tool(tname, targs, set(), {})
         assert out.get("status") == "denied_by_mode", f"{tname} not denied in plan mode: {out}"
+    rs.agent.lean = True  # lean mode: blocked too, as unavailable or by the policy
+    for tname, targs in plan_cases:
+        out, _ = rs.agent._execute_tool(tname, targs, set(), {})
+        assert out.get("status") in ("denied_by_mode", "unavailable"), f"{tname} not blocked in lean plan mode: {out}"
+    rs.agent.lean = None
 
     # Remote mode blocks reading secret files AND skips them during recursive grep_files
     tok_dir = tmp / "fake_home"
@@ -376,6 +383,23 @@ def test_cancel_foreground_command() -> None:
     assert elapsed < 6.0, f"Cancel took too long: {elapsed:.2f}s"
 
 
+def test_subscribe_resyncs_client_from_older_server_process() -> None:
+    """A browser reconnecting with a seq from before a server restart must get a resync."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow_resync_"))
+    mgr = _make_manager(tmp)
+    rs = mgr.create_session(name="resync-test")
+    rs.emit("notice", {"text": "one"})
+    rs.emit("notice", {"text": "two"})
+
+    _, missed, snap = rs.subscribe(since=34)  # client's lastSeq from the previous process
+    assert snap is not None and snap["last_seq"] == rs.last_seq
+    assert missed == []
+
+    _, missed_ok, snap_ok = rs.subscribe(since=1)  # normal reconnect still replays
+    assert snap_ok is None
+    assert [e["text"] for e in missed_ok] == ["two"]
+
+
 if __name__ == "__main__":
     tests = [
         test_sensitive_paths_and_plan_mode_security,
@@ -384,6 +408,7 @@ if __name__ == "__main__":
         test_streaming_websocket_and_replay,
         test_milestone2_approvals_full_diff_single_use_and_timeout,
         test_cancel_foreground_command,
+        test_subscribe_resyncs_client_from_older_server_process,
     ]
     for fn in tests:
         t0 = time.perf_counter()

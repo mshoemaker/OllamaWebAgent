@@ -1,0 +1,15 @@
+{
+  "default": "fast",
+  "profiles": {
+    "fast": {
+      "url": "http://127.0.0.1:8001",
+      "model": "qwen3.5-4b",
+      "description": "Small, quick model for everyday file work"
+    },
+    "expert": {
+      "url": "http://127.0.0.1:8000",
+      "model": "flint-colibri",
+      "description": "Bigger model for hard problems (several times slower on multi-step tasks; also serves the phone app)"
+    }
+  }
+}

@@ -23,7 +23,8 @@
     "systeminfo",
     "wmic",
     "Get-EventLog",
-    "which"
+    "which",
+    "Get-Command"
   ],
   "always_prompt_substrings": [
     "|",

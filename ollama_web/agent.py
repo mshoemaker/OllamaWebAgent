@@ -772,6 +772,42 @@ def build_system_prompt(
     )
 
 
+# Lean mode: what a small CPU-only model gets. Every tool description and every prompt line is read
+# by the model before each reply, which on a CPU engine like Colibri costs minutes with the full set.
+LEAN_TOOL_NAMES = ("read_file", "list_files", "grep_files", "write_file", "edit_file", "run_command")
+LEAN_PROJECT_CHARS = 3000
+
+
+def lean_tool_specs(read_only: bool) -> list[dict[str, Any]]:
+    allowed = {"read_file", "list_files", "grep_files"} if read_only else set(LEAN_TOOL_NAMES)
+    return [t for t in READ_ONLY_TOOLS + ACTION_TOOLS if t["function"]["name"] in allowed]
+
+
+def build_lean_system_prompt(cwd: Path, project_block: str = "", mode: str = "ask", read_only: bool = False) -> str:
+    now = datetime.now().astimezone().strftime("%A, %B %d, %Y %I:%M %p")
+    project = project_block.strip()
+    if len(project) > LEAN_PROJECT_CHARS:
+        project = project[:LEAN_PROJECT_CHARS] + "\n[...project notes truncated]"
+    tools = "read_file, list_files, grep_files" if read_only else ", ".join(LEAN_TOOL_NAMES)
+    rules = [
+        f"Tools: {tools}. Call them directly; the user approves actions.",
+        "Look before you answer: read or search files instead of guessing what they contain.",
+        "Read a file before editing it. edit_file needs old text that appears exactly once.",
+        "Only change files or run commands when the user asked for it. Never delete files, "
+        "commit or push unless asked.",
+        "After changing code, run a quick check (tests, or the script) when there is one.",
+        "If a tool fails twice, stop and explain. Be concise.",
+    ]
+    if mode == "plan" or read_only:
+        rules.append("PLAN MODE: only read. Reply with a step-by-step plan; change nothing.")
+    return (
+        "You are a careful coding assistant on a Windows PC, working on local files.\n"
+        f"Date: {now}. Working directory: {cwd}\n"
+        + "".join(f"- {r}\n" for r in rules)
+        + (f"\nProject notes:\n{project}\n" if project else "")
+    )
+
+
 @dataclass
 class ToolEvent:
     step: int
@@ -893,6 +929,8 @@ class OllamaWebAgent:
         cpu_only: bool = False,
         permission_mode: str = "ask",
         remote_mode: bool = False,
+        lean: bool | None = None,
+        profile: str = "",
     ) -> None:
         primary, fallback = resolve_backend_urls(ollama_url=ollama_url, fallback_url=fallback_url)
         self.model = model
@@ -900,6 +938,9 @@ class OllamaWebAgent:
         self.primary_url = primary
         self.fallback_url = fallback
         self.ollama_url = primary
+        # None = automatic: lean on Colibri (CPU-only), full tool set on Ollama.
+        self.lean = lean
+        self.profile = profile
         self._backend_kind: str | None = None
         self._using_fallback: bool = False
         self._failover_reason: str = ""
@@ -973,7 +1014,44 @@ class OllamaWebAgent:
         self.messages[0] = {"role": "system", "content": self._system_prompt()}
         return True, str(target)
 
+    def lean_active(self) -> bool:
+        if self.lean is not None:
+            return bool(self.lean)
+        kind = self._backend_kind
+        if kind is None:
+            kind = "ollama" if ":11434" in self.ollama_url else "colibri"
+        return kind == "colibri"
+
+    def tool_specs(self) -> list[dict[str, Any]]:
+        read_only = not self.allow_actions or self.policy.mode == "plan"
+        if self.lean_active():
+            return lean_tool_specs(read_only)
+        return READ_ONLY_TOOLS if read_only else READ_ONLY_TOOLS + ACTION_TOOLS
+
+    def use_server(self, url: str, profile: str = "") -> None:
+        """Point the agent at another backend server (e.g. a Colibri profile). History is kept."""
+        self.primary_url = normalize_backend_url(url)
+        self.ollama_url = self.primary_url
+        self._using_fallback = False
+        self._failover_reason = ""
+        self.profile = profile
+        self._backend_kind = None
+        self._colibri_active_model = ""
+        self._colibri_modalities = ["text"]
+        self.model = "auto"
+        self.last_prompt_tokens = 0
+        self.last_eval_tokens = 0
+        self._detect_backend(force=True)
+        self.messages[0] = {"role": "system", "content": self._system_prompt()}
+
     def _system_prompt(self) -> str:
+        if self.lean_active():
+            return build_lean_system_prompt(
+                cwd=self.cwd,
+                project_block=self.project_context_block,
+                mode=self.policy.mode,
+                read_only=not self.allow_actions,
+            )
         mem_block = self.memory_store.format_for_prompt() if self.memory_store else ""
         skills = list_skills(SKILLS_DIR)
         skills_block = ""
@@ -1610,14 +1688,18 @@ class OllamaWebAgent:
             "stream": True,
             "temperature": self.temperature,
         }
+        # Cap generation per step. Without this Colibri clamps max_tokens to the whole remaining
+        # context (~60k tokens), which on a CPU-only engine can stall a turn for a very long time.
+        try:
+            max_tokens = int(os.environ.get("COLIBRI_MAX_TOKENS", "4096") or 0)
+        except ValueError:
+            max_tokens = 4096
+        if max_tokens > 0:
+            payload["max_tokens"] = max_tokens
         if not use_think:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         if include_tools:
-            payload["tools"] = (
-                READ_ONLY_TOOLS + ACTION_TOOLS
-                if self.allow_actions and self.policy.mode != "plan"
-                else READ_ONLY_TOOLS
-            )
+            payload["tools"] = self.tool_specs()
 
         content_parts: list[str] = []
         thinking_parts: list[str] = []
@@ -1653,7 +1735,9 @@ class OllamaWebAgent:
                     if not line or not line.startswith("data:"):
                         continue
                     raw = line[5:].strip()
-                    if not raw or raw == "[DONE]":
+                    if raw == "[DONE]":
+                        break
+                    if not raw:
                         continue
                     try:
                         chunk = json.loads(raw)
@@ -1830,11 +1914,7 @@ class OllamaWebAgent:
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
         if include_tools:
-            payload["tools"] = (
-                READ_ONLY_TOOLS + ACTION_TOOLS
-                if self.allow_actions and self.policy.mode != "plan"
-                else READ_ONLY_TOOLS
-            )
+            payload["tools"] = self.tool_specs()
 
         content_parts: list[str] = []
         thinking_parts: list[str] = []
@@ -2088,6 +2168,14 @@ class OllamaWebAgent:
         blocked = self.guard.should_block(name, args)
         if blocked:
             return {"status": "blocked_repeat", "error": blocked}, "blocked repeated call"
+
+        # Lean mode refuses tools outside the lean set; plan/read-only denials stay with the policy below.
+        if self.lean_active() and name not in LEAN_TOOL_NAMES:
+            offered = ", ".join(t["function"]["name"] for t in self.tool_specs())
+            return (
+                {"status": "unavailable", "error": f"Tool '{name}' is not available. Use one of: {offered}."},
+                f"unavailable tool {name}",
+            )
 
         if name in APPROVAL_REQUIRED_TOOLS:
             if not self.allow_actions:

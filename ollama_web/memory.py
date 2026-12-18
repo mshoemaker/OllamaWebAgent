@@ -127,6 +127,7 @@ class SessionStore:
         token_stats: dict[str, Any] | None = None,
         cwd: str = "",
         mode: str = "",
+        profile: str = "",
     ) -> Path:
         compact = _compact_messages_for_storage(messages)
         user_msgs = [m.get("content", "") for m in compact if m.get("role") == "user" and m.get("content")]
@@ -155,6 +156,7 @@ class SessionStore:
                 "think": think,
                 "cwd": cwd,
                 "mode": mode,
+                **({"profile": profile} if profile else {}),
                 "created_at": created_at or now,
                 "updated_at": now,
                 "turns": len(user_msgs),
