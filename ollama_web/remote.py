@@ -39,6 +39,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSoc
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from . import colibri_profiles
 from .agent import OllamaWebAgent, ToolEvent
 from .agentic import (
     EDIT_TOOLS,
@@ -629,6 +630,7 @@ class RemoteSession:
             "mode": self.agent.policy.mode,
             "cwd": str(self.agent.cwd),
             "think": self.agent.think,
+            "profile": self.agent.profile,
             "running": running,
             "waiting_for_gpu": waiting_gpu,
             "streaming_text": streaming,
@@ -704,10 +706,44 @@ class RemoteSessionManager:
         self.memory_store = MemoryStore(memory_file)
         self.projects_file = projects_file
 
+        # Colibri profiles (fast / expert servers): switchable per session, but only when the
+        # server we were started on is one of them. Otherwise profiles stay off.
+        self.profiles_config: dict[str, Any] = colibri_profiles.load_config()
+        self.default_profile = ""
+        for pname in colibri_profiles.profile_names(self.profiles_config):
+            if colibri_profiles.profile_url(pname, self.profiles_config) == self.ollama_url.rstrip("/"):
+                self.default_profile = pname
+                break
+
         self._sessions: dict[str, RemoteSession] = {}
         self._lock = threading.Lock()
         self._gpu_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
+
+    def profiles_enabled(self) -> bool:
+        return bool(self.default_profile)
+
+    def profile_list(self) -> list[dict[str, Any]]:
+        if not self.profiles_enabled():
+            return []
+        out = []
+        for name, p in self.profiles_config["profiles"].items():
+            out.append(
+                {
+                    "name": name,
+                    "model": str(p.get("model") or ""),
+                    "description": str(p.get("description") or ""),
+                    "default": name == self.default_profile,
+                }
+            )
+        return out
+
+    def _profile_target(self, profile: str) -> tuple[str, str]:
+        """(profile name, server url) for a requested profile; the default when none or unknown."""
+        if self.profiles_enabled():
+            name = profile if profile in self.profiles_config["profiles"] else self.default_profile
+            return name, colibri_profiles.profile_url(name, self.profiles_config) or self.ollama_url
+        return "", self.ollama_url
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -715,15 +751,19 @@ class RemoteSessionManager:
             for rs in self._sessions.values():
                 rs.set_loop(loop)
 
-    def _build_agent(self, model: str, cwd: Path, mode: str, think: bool = False) -> OllamaWebAgent:
+    def _build_agent(
+        self, model: str, cwd: Path, mode: str, think: bool = False, profile: str = ""
+    ) -> OllamaWebAgent:
         safe_mode = mode if mode in self.allowed_modes else self.default_mode
         toolbox = WebToolbox(
             searxng_url=self.searxng_url,
             allow_ddg_fallback=not self.strict_searxng,
         )
+        profile_name, url = self._profile_target(profile)
         return OllamaWebAgent(
             model=model or self.default_model,
-            ollama_url=self.ollama_url,
+            ollama_url=url,
+            profile=profile_name,
             toolbox=toolbox,
             num_ctx=self.num_ctx,
             think=think,
@@ -743,7 +783,10 @@ class RemoteSessionManager:
         cwd: str = "",
         mode: str = "",
         think: bool = False,
+        profile: str = "",
     ) -> RemoteSession:
+        if profile and self.profiles_enabled() and profile not in self.profiles_config["profiles"]:
+            raise HTTPException(status_code=400, detail=f"Unknown model profile '{profile}'.")
         target_cwd = self.default_cwd
         if cwd:
             cand = Path(cwd).expanduser().resolve()
@@ -758,7 +801,9 @@ class RemoteSessionManager:
                 detail=f"Mode '{chosen_mode}' is not allowed remotely. Allowed: {', '.join(self.allowed_modes)}",
             )
         sid = self.session_store.make_new_id(name or "remote")
-        agent = self._build_agent(model or self.default_model, target_cwd, chosen_mode, think=think)
+        agent = self._build_agent(
+            model or self.default_model, target_cwd, chosen_mode, think=think, profile=profile
+        )
         rs = RemoteSession(session_id=sid, name=name or sid, agent=agent, loop=self._loop)
         with self._lock:
             self._sessions[sid] = rs
@@ -786,6 +831,7 @@ class RemoteSessionManager:
                     cwd=saved_cwd,
                     mode=saved_mode,
                     think=bool(data.get("think", False)),
+                    profile=str(data.get("profile") or ""),
                 )
                 agent.load_session_messages(
                     data.get("messages") or [],
@@ -870,6 +916,7 @@ class RemoteSessionManager:
             },
             cwd=str(rs.agent.cwd),
             mode=rs.agent.policy.mode,
+            profile=rs.agent.profile,
         )
 
     def update_session_settings(
@@ -880,10 +927,30 @@ class RemoteSessionManager:
         model: str | None = None,
         cwd: str | None = None,
         think: bool | None = None,
+        profile: str | None = None,
     ) -> dict[str, Any]:
+        # Re-sending the profile the session already has is a no-op, so the phone can safely
+        # re-assert its switch before every turn (even while a turn is still finishing).
+        if profile is not None and profile == rs.agent.profile and all(
+            v is None for v in (mode, model, cwd, think)
+        ):
+            return rs.snapshot()
         with rs._lock:
             if rs.running:
                 raise HTTPException(status_code=409, detail="Cannot change settings while a turn is running.")
+        if profile is not None and profile != rs.agent.profile:
+            if not self.profiles_enabled():
+                raise HTTPException(status_code=400, detail="Model profiles are not available on this server.")
+            if profile not in self.profiles_config["profiles"]:
+                raise HTTPException(status_code=400, detail=f"Unknown model profile '{profile}'.")
+            name, url = self._profile_target(profile)
+            if not colibri_profiles.probe(url)[0]:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"The '{name}' Colibri server ({url}) is not running. "
+                    "Start it on the PC with G:\\colibri-data\\start-colibri.ps1.",
+                )
+            rs.agent.use_server(url, name)
         if mode is not None:
             if mode not in self.allowed_modes:
                 raise HTTPException(
@@ -927,6 +994,7 @@ class RemoteSessionManager:
                 "- `/todo` — show current task list\n"
                 "- `/memory` — list persistent memories\n"
                 "- `/think [on|off]` — toggle thinking mode\n"
+                "- `/fast` / `/expert` — switch to the fast or the expert Colibri model\n"
                 "- `/compact` — summarize conversation to free context\n"
                 "- `/clear` — reset conversation messages"
             )
@@ -987,6 +1055,16 @@ class RemoteSessionManager:
                 val = arg.strip().lower() in ("on", "true", "1", "yes")
             self.update_session_settings(rs, think=val)
             return {"ok": True, "text": f"Thinking mode: `{'on' if val else 'off'}`."}
+
+        if cmd in ("/fast", "/expert"):
+            if not self.profiles_enabled():
+                return {"ok": False, "text": "Model profiles are not available on this server."}
+            target = cmd[1:]
+            try:
+                self.update_session_settings(rs, profile=target)
+            except HTTPException as exc:
+                return {"ok": False, "text": str(exc.detail)}
+            return {"ok": True, "text": f"Using the `{target}` model (`{rs.agent.ollama_url}`)."}
 
         if cmd == "/status":
             ok_ol, ol_msg = rs.agent.check_ollama()
@@ -1247,6 +1325,7 @@ class CreateSessionBody(BaseModel):
     cwd: str = ""
     mode: str = ""
     think: bool = False
+    profile: str = ""
 
 
 class UpdateSessionBody(BaseModel):
@@ -1254,6 +1333,7 @@ class UpdateSessionBody(BaseModel):
     model: str | None = None
     cwd: str | None = None
     think: bool | None = None
+    profile: str | None = None
 
 
 class TurnBody(BaseModel):
@@ -1465,6 +1545,8 @@ def create_remote_app(
             "allowed_modes": list(manager.allowed_modes),
             "projects": load_projects(manager.projects_file),
             "models": models,
+            "profiles": manager.profile_list(),
+            "default_profile": manager.default_profile,
         }
 
     @app.get("/api/sessions")
@@ -1481,6 +1563,7 @@ def create_remote_app(
             cwd=body.cwd,
             mode=body.mode,
             think=body.think,
+            profile=body.profile,
         )
         return rs.snapshot()
 
@@ -1500,6 +1583,7 @@ def create_remote_app(
             model=body.model,
             cwd=body.cwd,
             think=body.think,
+            profile=body.profile,
         )
 
     @app.delete("/api/sessions/{session_id}")
