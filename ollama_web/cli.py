@@ -2463,6 +2463,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    raw_argv = list(argv if argv is not None else sys.argv[1:])
+    url_flag_given = any(a == "--ollama-url" or a.startswith("--ollama-url=") for a in raw_argv)
     effective_fallback = "" if args.no_fallback else args.fallback_url
     if args.remote:
         from .remote import run_remote_server
@@ -2471,7 +2473,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_remote_server(
             port=args.remote_port,
             model=args.model or DEFAULT_MODEL,
-            ollama_url=args.ollama_url,
+            # None lets the remote server use the environment or the default Colibri profile.
+            ollama_url=args.ollama_url if url_flag_given else None,
             fallback_url=effective_fallback,
             searxng_url=args.searxng_url,
             strict_searxng=args.strict_searxng,
@@ -2499,8 +2502,7 @@ def main(argv: list[str] | None = None) -> int:
     selected_model = args.model or DEFAULT_MODEL
 
     # Colibri profiles (fast / expert): used unless a backend URL was given explicitly.
-    raw_argv = list(argv if argv is not None else sys.argv[1:])
-    explicit_url = any(a == "--ollama-url" or a.startswith("--ollama-url=") for a in raw_argv) or bool(
+    explicit_url = url_flag_given or bool(
         os.environ.get("COLIBRI_URL") or os.environ.get("OLLAMA_HOST")
     )
     profile_name = ""

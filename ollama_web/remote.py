@@ -1714,6 +1714,17 @@ def create_remote_app(
     return app
 
 
+def default_backend_url(ollama_url: str | None = None) -> tuple[str | None, str]:
+    """(backend url, notice): the Colibri profile default, as in the CLI, unless a URL was given.
+
+    An explicit URL, COLIBRI_URL or OLLAMA_HOST wins; those are left to resolve_backend_urls().
+    """
+    if ollama_url or os.environ.get("COLIBRI_URL") or os.environ.get("OLLAMA_HOST"):
+        return ollama_url, ""
+    _, url, notice = colibri_profiles.resolve()
+    return url or None, notice
+
+
 def run_remote_server(
     *,
     host: str = "127.0.0.1",
@@ -1741,6 +1752,10 @@ def run_remote_server(
     local_hn = socket.gethostname().strip().lower()
     if local_hn:
         host_set.add(local_hn)
+
+    ollama_url, profile_notice = default_backend_url(ollama_url)
+    if profile_notice:
+        print(profile_notice)
 
     manager = RemoteSessionManager(
         default_model=model,
@@ -1788,7 +1803,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ollama-url",
         default=None,
-        help="Primary backend URL (Colibri or Ollama; defaults to COLIBRI_URL / OLLAMA_HOST / http://127.0.0.1:8000).",
+        help="Primary backend URL (Colibri or Ollama; defaults to COLIBRI_URL / OLLAMA_HOST / the default profile in colibri_models.json).",
     )
     parser.add_argument(
         "--fallback-url",
