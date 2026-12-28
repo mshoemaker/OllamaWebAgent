@@ -55,6 +55,29 @@ It never switches in the middle of a task (an open task list turns a switch into
 
 Tests: `.venv\Scripts\python.exe tests\test_agentic.py` and `tests\test_router.py`
 
+## Install
+
+```powershell
+irm https://raw.githubusercontent.com/mshoemaker/OllamaWebAgent/main/install.ps1 | iex
+```
+
+This installs `ollama-web`, `ask-web` and `ollama-web-remote` for your user, in their own environment (via
+[uv](https://docs.astral.sh/uv/), which is installed if missing). No Python, git or admin rights needed. You also
+need [Ollama](https://ollama.com/download) and a model: `ollama pull qwen3.5:4b`. Run the command again to upgrade.
+
+From a clone, the script installs that copy and takes options:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Model qwen3.5:4b -SearXNG   # pull a model, start local search (Docker)
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall                   # -Purge also deletes your data
+```
+
+An installed copy keeps its settings, skills, sessions and memory in `%LOCALAPPDATA%\OllamaWebAgent` (move it with
+`OLLAMA_WEB_HOME`), including `start-searxng.ps1` / `stop-searxng.ps1`. When run from a clone, the repo folder is used as before.
+
+Ollama has no plugin system: the apps in `ollama launch` are built into Ollama itself, so this can't be added there
+without a change to Ollama.
+
 ## Quick Start
 
 ```powershell

@@ -24,7 +24,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from .paths import PROJECT_ROOT
+
 SCRATCH_DIR = PROJECT_ROOT / "scratch"
 LOGS_DIR = PROJECT_ROOT / "logs"
 EXIT_MARKER = "[[job-exit:"

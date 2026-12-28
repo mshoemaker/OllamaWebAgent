@@ -14,7 +14,8 @@ from typing import Any
 
 import httpx
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from .paths import PROJECT_ROOT
+
 CONFIG_FILE = PROJECT_ROOT / "colibri_models.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {

@@ -35,6 +35,7 @@ from .extras import (
 from .memory import MemoryStore, SessionStore
 from . import colibri_profiles
 from . import net
+from .paths import PROJECT_ROOT
 from .router import ModelRouter, RouteDecision
 from .search import (
     DEFAULT_ALWAYS_PROMPT_SUBSTRINGS,
@@ -57,7 +58,6 @@ DEFAULT_MODEL = os.environ.get("OLLAMA_WEB_MODEL", "auto")
 DEFAULT_SEARXNG = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888")
 DEFAULT_OLLAMA, DEFAULT_FALLBACK = resolve_backend_urls()
 DEFAULT_CTX = int(os.environ.get("OLLAMA_WEB_CTX", "32768"))
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 NOTES_FILE = Path(
     os.environ.get("OLLAMA_WEB_NOTES_FILE", str(PROJECT_ROOT / "model_notes.json"))
 )

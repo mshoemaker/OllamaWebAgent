@@ -1129,7 +1129,7 @@ class WebToolbox:
             return {"error": f"Working directory does not exist: {work_dir}"}
 
         if background:
-            log_root = logs_dir or (Path(__file__).resolve().parent.parent / "logs")
+            log_root = logs_dir or (PROJECT_ROOT / "logs")
             log_root.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             log_file = log_root / f"job_{stamp}.log"

@@ -31,5 +31,18 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["ollama_web"]
 
+# Starter files copied into the user's data folder on first run (ollama_web/paths.py).
+# Left out on purpose: projects.json, colibri_models.json and approved_commands.json are personal,
+# and nobody should get pre-approved shell commands they did not choose.
+[tool.hatch.build.targets.wheel.force-include]
+"routing.json" = "ollama_web/defaults/routing.json"
+"model_notes.json" = "ollama_web/defaults/model_notes.json"
+"hooks.example.json" = "ollama_web/defaults/hooks.example.json"
+"skills" = "ollama_web/defaults/skills"
+"docker-compose.yml" = "ollama_web/defaults/docker-compose.yml"
+"searxng/settings.example.yml" = "ollama_web/defaults/searxng/settings.example.yml"
+"start-searxng.ps1" = "ollama_web/defaults/start-searxng.ps1"
+"stop-searxng.ps1" = "ollama_web/defaults/stop-searxng.ps1"
+
 [tool.uv]
 package = true
