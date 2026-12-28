@@ -9,10 +9,12 @@ import shlex
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -31,6 +33,12 @@ from .extras import (
     open_in_browser,
     save_projects,
     tail_job_log,
+)
+from .agentic import (
+    PERMISSION_MODES,
+    is_high_stakes_command,
+    is_read_only_command,
+    is_sensitive_edit_path,
 )
 from .memory import MemoryStore, SessionStore
 from . import colibri_profiles
@@ -52,6 +60,7 @@ from .workspace import (
     grab_clipboard_image,
     preview_edit_file,
     preview_write_file,
+    resolve_path,
 )
 
 DEFAULT_MODEL = os.environ.get("OLLAMA_WEB_MODEL", "auto")
@@ -92,6 +101,7 @@ ALL_SLASH_COMMANDS = [
     "/unc",
     "/mode",
     "/todo",
+    "/undo",
     "/go",
     "/cd",
     "/git-all",
@@ -515,6 +525,7 @@ def _build_prompt_session(agent: OllamaWebAgent) -> Any | None:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.completion import Completer, Completion
         from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.key_binding import KeyBindings
 
         cached_models: list[str] = []
         try:
@@ -557,8 +568,18 @@ def _build_prompt_session(agent: OllamaWebAgent) -> Any | None:
                         if s["name"].lower().startswith(rest_low):
                             yield Completion(s["name"], start_position=-len(rest))
 
+        keys = KeyBindings()
+
+        @keys.add("s-tab")
+        def _next_mode(event) -> None:
+            modes = PERMISSION_MODES
+            agent.policy.mode = modes[(modes.index(agent.policy.mode) + 1) % len(modes)]
+            event.app.invalidate()
+
         HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
         return PromptSession(
+            key_bindings=keys,
+            bottom_toolbar=lambda: f" mode: {agent.policy.mode}  (Shift+Tab to change)",
             history=FileHistory(str(HISTORY_FILE)),
             completer=_SlashCompleter(),
             complete_while_typing=False,
@@ -620,7 +641,10 @@ def _print_allowlist(console: Console) -> None:
         )
     )
     console.print(
-        "[dim]Note: Commands with pipes/chaining (|, ;, &&, >, $() etc.) always ask for approval.[/dim]"
+        "[dim]Read-only commands (ls, Get-Content, git status, ...) never ask, even when piped together.[/dim]"
+    )
+    console.print(
+        "[dim]Note: Other commands with pipes/chaining (|, ;, &&, >, $() etc.) always ask for approval.[/dim]"
     )
 
 
@@ -775,16 +799,50 @@ def _make_approval_handler(
     non_interactive: bool = False,
 ):
     """Build a human-in-the-loop approval callback with diff previews and allowlist."""
+    policy = agent.policy
+    cwd = agent.cwd.resolve()
+
+    def ask_edit(question: str, args: dict[str, Any]) -> bool:
+        """y / N, plus 'a' to stop asking about edits in this folder for the session."""
+        target = resolve_path(str(args.get("path", "")), agent.cwd)
+        root = cwd if target.is_relative_to(cwd) else target.parent
+        # Never open up sensitive files, a whole drive, or the home folder and its parents
+        offer = not is_sensitive_edit_path(target) and not Path.home().is_relative_to(root) and root != Path(root.anchor)
+        extra = rf" / \[a]lways this session in {escape(str(root))}" if offer else ""
+        ans = console.input(
+            f"[bold yellow]{question} \\[y]es{extra} / \\[N]o: [/bold yellow]"
+        ).strip().lower()
+        if offer and ans in ("a", "always"):
+            policy.edit_roots.add(root)
+            return True
+        return ans in ("y", "yes")
+
+    def ask_session(question: str, key: str, label: str) -> bool:
+        """y / N, plus 'a' to stop asking about this kind of action for the session."""
+        ans = console.input(
+            f"[bold yellow]{question} \\[y]es / \\[a]lways this session ({label}) / \\[N]o: [/bold yellow]"
+        ).strip().lower()
+        if ans in ("a", "always"):
+            policy.session_allow.add(key)
+            return True
+        return ans in ("y", "yes")
 
     def on_approval_needed(name: str, args: dict[str, Any]) -> bool:
         if name == "run_command":
             command = str(args.get("command", "")).strip()
             is_bg = bool(args.get("background", False))
             is_gpu = bool(args.get("free_gpu", False)) or is_gpu_heavy_command(command)
+            if (
+                not is_bg
+                and not args.get("free_gpu")
+                and is_read_only_command(command, str(args.get("shell") or "powershell"))
+            ):
+                return True
             if not is_bg and not is_gpu:
                 prefixes, blocked = _load_allowlist()
                 matched = is_command_preapproved(command, prefixes, blocked)
-                if matched:
+                # A broad prefix ("gh", "powershell") doesn't cover high-stakes use; one naming it ("git push") does
+                if matched and (not is_high_stakes_command(command) or is_high_stakes_command(matched)):
                     if not non_interactive:
                         console.print(
                             f"  [dim]>[/dim] [green]Auto-approved[/green] [dim](allowlist '{matched}'): {command}[/dim]"
@@ -792,6 +850,20 @@ def _make_approval_handler(
                     return True
 
         if auto_yes:
+            return True
+
+        # Downloads are remembered per site, and only while they create a new file in the working folder
+        download_key = ""
+        if name == "download_file":
+            url = str(args.get("url", ""))
+            host = (urlparse(url).hostname or "").lower()
+            dest = resolve_download_path(url, str(args.get("destination", "")), agent.cwd)
+            if host and dest.is_relative_to(cwd) and not dest.exists() and not is_sensitive_edit_path(dest):
+                download_key = f"download:{host}"
+        if name == "generate_image" and "generate_image" in policy.session_allow:
+            if resolve_backend(str(args.get("backend") or "auto")) != "agy":
+                return True
+        if download_key and download_key in policy.session_allow:
             return True
 
         if non_interactive or not sys.stdin.isatty():
@@ -820,8 +892,7 @@ def _make_approval_handler(
                         border_style="yellow",
                     )
                 )
-                ans = console.input("[bold yellow]Write this file? [y/N]: [/bold yellow]").strip().lower()
-                return ans in ("y", "yes")
+                return ask_edit("Write this file?", args)
 
             if name == "edit_file":
                 fpath, count, diff_str, err = preview_edit_file(
@@ -845,8 +916,7 @@ def _make_approval_handler(
                         border_style="yellow",
                     )
                 )
-                ans = console.input("[bold yellow]Apply this edit? [y/N]: [/bold yellow]").strip().lower()
-                return ans in ("y", "yes")
+                return ask_edit("Apply this edit?", args)
 
             if name == "multi_edit":
                 edits = args.get("edits") or []
@@ -861,18 +931,17 @@ def _make_approval_handler(
                 header.append_text(_format_diff_text(diff_str))
                 console.print(Panel(header, title="[bold yellow]Approval Required: Multi-Edit[/bold yellow]",
                                     border_style="yellow"))
-                ans = console.input("[bold yellow]Apply all edits? [y/N]: [/bold yellow]").strip().lower()
-                return ans in ("y", "yes")
+                return ask_edit("Apply all edits?", args)
 
             if name == "stop_job":
                 console.print(Panel(f"[bold]Stop PID:[/bold] {args.get('pid')} (and its child processes)",
                                     title="[bold yellow]Approval Required: Stop Job[/bold yellow]", border_style="yellow"))
-                ans = console.input("[bold yellow]Stop this job? [y/N]: [/bold yellow]").strip().lower()
+                ans = console.input("[bold yellow]Stop this job? \\[y/N]: [/bold yellow]").strip().lower()
                 return ans in ("y", "yes")
 
             if name == "download_file":
                 url = str(args.get("url", ""))
-                target = resolve_download_path(url, str(args.get("destination", "")))
+                target = resolve_download_path(url, str(args.get("destination", "")), agent.cwd)
                 overwrite_warn = (
                     "\n[bold red]WARNING: Destination file already exists and will be overwritten![/bold red]"
                     if target.exists()
@@ -886,7 +955,9 @@ def _make_approval_handler(
                         border_style="yellow",
                     )
                 )
-                ans = console.input("[bold yellow]Allow download? [y/N]: [/bold yellow]").strip().lower()
+                if download_key:
+                    return ask_session("Allow download?", download_key, f"from {host}")
+                ans = console.input("[bold yellow]Allow download? \\[y/N]: [/bold yellow]").strip().lower()
                 return ans in ("y", "yes")
 
             if name == "run_command":
@@ -895,7 +966,7 @@ def _make_approval_handler(
                 timeout = int(args.get("timeout", 60) or 60)
                 is_bg = bool(args.get("background", False))
                 is_gpu = bool(args.get("free_gpu", False)) or is_gpu_heavy_command(command)
-                high_risk = is_high_risk_command(command)
+                high_risk = is_high_risk_command(command) or is_high_stakes_command(command)
                 mode_line = (
                     "\n[bold cyan]Mode:[/bold cyan]    BACKGROUND (detached process with log file in logs/)"
                     if is_bg
@@ -907,11 +978,14 @@ def _make_approval_handler(
                     else ""
                 )
                 risk_banner = (
-                    "\n[bold red]HIGH RISK: This command matches a destructive or remote-execution pattern![/bold red]"
+                    "\n[bold red]HIGH RISK: This command may delete, publish or send something, or run remote code![/bold red]"
                     if high_risk
                     else ""
                 )
                 suggested = suggest_command_prefix(command)
+                # Only offer "always" when the saved prefix would really match this command next time
+                if suggested and not is_command_preapproved(command, [suggested], _load_allowlist()[1]):
+                    suggested = ""
                 console.print(
                     Panel(
                         f"[bold]Command:[/bold] {command}\n"
@@ -923,11 +997,11 @@ def _make_approval_handler(
                     )
                 )
                 if high_risk or is_bg or is_gpu or not suggested:
-                    ans = console.input("[bold yellow]Run this command? [y/N]: [/bold yellow]").strip().lower()
+                    ans = console.input("[bold yellow]Run this command? \\[y/N]: [/bold yellow]").strip().lower()
                     return ans in ("y", "yes")
 
                 ans = console.input(
-                    f"[bold yellow]Run? [y]es once / [a]lways allow '{suggested}' / [N]o: [/bold yellow]"
+                    f"[bold yellow]Run? \\[y]es once / \\[a]lways allow '{suggested}' / \\[N]o: [/bold yellow]"
                 ).strip().lower()
                 if ans in ("a", "always"):
                     prefixes, blocked = _load_allowlist()
@@ -968,7 +1042,9 @@ def _make_approval_handler(
                         border_style="cyan",
                     )
                 )
-                ans = console.input(f"[bold yellow]Generate image with {chosen_b}? [y/N]: [/bold yellow]").strip().lower()
+                if chosen_b != "agy":
+                    return ask_session(f"Generate image with {chosen_b}?", "generate_image", "local images")
+                ans = console.input(f"[bold yellow]Generate image with {chosen_b}? \\[y/N]: [/bold yellow]").strip().lower()
                 return ans in ("y", "yes")
 
             if name in ("ask_claude", "ask_antigravity"):
@@ -993,7 +1069,7 @@ def _make_approval_handler(
                         border_style="magenta",
                     )
                 )
-                ans = console.input(f"[bold yellow]Send this to {label}? [y/N]: [/bold yellow]").strip().lower()
+                ans = console.input(f"[bold yellow]Send this to {label}? \\[y/N]: [/bold yellow]").strip().lower()
                 return ans in ("y", "yes")
 
             return False
@@ -1058,9 +1134,13 @@ def _apply_route(console: Console, agent: OllamaWebAgent, router: ModelRouter, d
         console.print(f"[dim cyan]Switching model {old} -> {d.target} ({d.reason}). "
                       "/model <name> pins a model, /router off disables auto-routing.[/dim cyan]")
         return
-    # suggestion
+    # suggestion: only a tip, unless the user chose `/router suggest`
     if not interactive or not sys.stdin.isatty():
         console.print(f"[dim]Tip: {d.target} may handle this better ({d.reason}). Use -m {d.target}.[/dim]")
+        return
+    if router.mode != "suggest":
+        console.print(f"[dim]Tip: {d.target} may handle this better ({d.reason}). /model {d.target} switches.[/dim]")
+        router.record_answer(d, "n")  # keeps the tip quiet for the next few turns
         return
     note = "Loading it takes a moment (large models also run partly on CPU)."
     if after_turn:
@@ -1348,7 +1428,7 @@ def _repl(
         else "[red]SearXNG OFFLINE[/red]"
     )
     actions_badge = (
-        "[green]prompt + allowlist[/green]"
+        f"[green]{agent.policy.mode}[/green]"
         if agent.allow_actions
         else "[yellow]read-only[/yellow]"
     )
@@ -1485,6 +1565,7 @@ def _repl(
                     "  /cpu                     Toggle CPU-only mode (0 MiB VRAM so GPU jobs like Qwen3-TTS run full speed)\n"
                     "  /unload                  Evict Ollama models from GPU VRAM immediately\n"
                     "  /mode [plan|ask|accept-edits|auto]  Show or switch permission mode\n"
+                    "  /undo                    Undo the file edits from the last turn that made any (repeat to go further)\n"
                     "  /todo                    Show the agent's current task list\n"
                     "  /router [auto|suggest|off]  Show or set automatic model routing (/model auto resumes it)\n"
                     "  /uncensored [on|off|retry|auto|ask|never]  Uncensored model: pin it, retry the last\n"
@@ -1847,7 +1928,7 @@ def _repl(
                     console.print(f"[green]Permission mode: {agent.policy.mode}[/green]")
                 else:
                     console.print(
-                        f"Mode: [bold]{agent.policy.mode}[/bold]  (plan = read-only planning, ask = approve every action, "
+                        f"Mode: [bold]{agent.policy.mode}[/bold]  (plan = read-only planning, ask = approve edits and commands, "
                         "accept-edits = auto-approve file edits in the working folder, auto = approve all except "
                         "high-stakes: deletes, git push, scheduled tasks, uploads, cloud consults)"
                     )
@@ -1912,6 +1993,20 @@ def _repl(
             elif cmd == "/todo":
                 console.print(agent.todos.render() or "[dim]No task list yet.[/dim]")
                 continue
+            elif cmd == "/undo":
+                restored, skipped = agent.undo_last_edits()
+                for path in restored:
+                    if path not in skipped:
+                        done = "Restored" if path.exists() else "Removed (it was new)"
+                        console.print(f"[green]{done}:[/green] {escape(str(path))}")
+                for path, why in skipped.items():
+                    part = "Only partly undone" if path in restored else "Left alone"
+                    console.print(f"[yellow]{part}:[/yellow] {escape(str(path))} ({escape(why)})")
+                if not restored and not skipped:
+                    console.print("[dim]No file edits to undo in this session.[/dim]")
+                else:
+                    console.print("[dim]Only the agent's file edits are undone, not changes made by commands.[/dim]")
+                continue
             elif cmd == "/jobs":
                 _print_jobs(console)
                 continue
@@ -1930,7 +2025,7 @@ def _repl(
                     console.print("Usage: /kill <PID>  (run /jobs to see PIDs)")
                     continue
                 target_pid = int(arg.strip())
-                ans = console.input(f"[bold yellow]Stop background job PID {target_pid}? [y/N]: [/bold yellow]").strip().lower()
+                ans = console.input(f"[bold yellow]Stop background job PID {target_pid}? \\[y/N]: [/bold yellow]").strip().lower()
                 if ans not in ("y", "yes"):
                     console.print("[dim]Cancelled.[/dim]")
                     continue
@@ -2399,9 +2494,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--mode",
         choices=["plan", "ask", "accept-edits", "auto"],
-        default=os.environ.get("OLLAMA_WEB_MODE", "ask"),
-        help="Permission mode: plan (read-only, propose a plan), ask (approve every action), accept-edits "
-        "(file edits inside the working folder auto-approved), auto (everything except high-stakes actions).",
+        default=os.environ.get("OLLAMA_WEB_MODE", "accept-edits"),
+        help="Permission mode: plan (read-only, propose a plan), ask (approve edits and commands), "
+        "accept-edits (default: file edits inside the working folder auto-approved), auto (everything except high-stakes actions).",
     )
     parser.add_argument(
         "--read-only",

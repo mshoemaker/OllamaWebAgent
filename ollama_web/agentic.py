@@ -48,6 +48,9 @@ class FileTracker:
         except OSError:
             pass
 
+    def forget(self, path: Path) -> None:
+        self._seen.pop(self._key(path), None)
+
     def check_before_write(self, path: Path) -> str | None:
         """Return an error string if writing/editing `path` would be blind or stale, else None."""
         if not path.exists():
@@ -67,6 +70,61 @@ class FileTracker:
         except OSError:
             pass
         return None
+
+
+# --------------------------------------------------------------------------- undo
+def _read_or_none(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+class EditHistory:
+    """In-memory record of the agent's own file edits, so `/undo` can roll back one turn at a time."""
+
+    MAX_TURNS = 50
+
+    def __init__(self) -> None:
+        self._turns: list[list[tuple[Path, bytes | None, bytes | None]]] = []
+
+    def begin_turn(self) -> None:
+        if not self._turns or self._turns[-1]:
+            self._turns.append([])
+            del self._turns[:-self.MAX_TURNS]
+
+    def record(self, path: Path, before: bytes | None) -> None:
+        """Call after an edit; `before` is the old content, or None if the file did not exist."""
+        if not self._turns:
+            self.begin_turn()
+        self._turns[-1].append((path, before, _read_or_none(path)))
+
+    def undo(self) -> tuple[list[Path], dict[Path, str]]:
+        """Roll back the latest turn that changed files. Returns (restored, {skipped file: reason}).
+
+        A file that no longer matches what the agent wrote is left alone, so later changes are never lost.
+        """
+        while self._turns and not self._turns[-1]:
+            self._turns.pop()
+        restored: list[Path] = []
+        skipped: dict[Path, str] = {}
+        for path, before, after in reversed(self._turns.pop() if self._turns else []):
+            if path in skipped:
+                continue
+            try:
+                if _read_or_none(path) != after:
+                    skipped[path] = "changed since the edit"
+                    continue
+                if before is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(before)
+            except OSError as exc:
+                skipped[path] = str(exc)
+                continue
+            if path not in restored:
+                restored.append(path)
+        return restored, skipped
 
 
 # --------------------------------------------------------------------------- todo list
@@ -149,7 +207,7 @@ HIGH_STAKES_PATTERNS = [
     r"\bgit\s+push\b", r"\bgit\s+reset\s+--hard\b", r"\bgit\s+clean\b", r"\bgit\s+push\s+.*--force",
     r"\bschtasks\b", r"register-scheduledtask", r"unregister-scheduledtask",
     r"\bremove-item\b", r"\brm\s", r"\brmdir\b", r"\brd\s", r"\bdel\s", r"\berase\b",
-    r"\bformat(-volume)?\b", r"\bshutdown\b", r"\brestart-computer\b", r"\bstop-computer\b",
+    r"\bformat-volume\b", r"(?<![-\w])format(\.com)?\s+[\"']?[a-z]:", r"\bshutdown\b", r"\brestart-computer\b", r"\bstop-computer\b",
     r"\breg\s+(delete|add)\b", r"\bset-executionpolicy\b",
     r"\b(npm|pnpm|yarn)\s+publish\b", r"\btwine\s+upload\b", r"\bdocker\s+push\b", r"\bgh\s+(pr|release|repo)\s+create\b",
     r"upload", r"\bsend-mailmessage\b", r"invoke-(webrequest|restmethod).*-method\s+(post|put|delete)",
@@ -160,6 +218,53 @@ HIGH_STAKES_PATTERNS = [
 def is_high_stakes_command(command: str) -> bool:
     low = (command or "").lower()
     return any(re.search(p, low) for p in HIGH_STAKES_PATTERNS)
+
+
+# Commands that only look at things: these never prompt in the CLI, like in Claude Code.
+READ_ONLY_COMMANDS = {
+    "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "grep", "rg", "findstr", "echo", "whoami", "which",
+    "get-childitem", "gci", "get-content", "gc", "get-location", "get-item", "test-path", "resolve-path",
+    "get-command", "get-date", "get-process", "get-filehash", "select-string", "select-object",
+    "sort-object", "group-object", "measure-object", "format-table", "format-list", "out-string",
+    "write-output", "convertto-json",
+}
+READ_ONLY_GIT = {"status", "log", "diff", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog"}
+VERSION_TOOLS = {"python", "py", "node", "npm", "git", "uv", "pip", "docker", "ollama", "ffmpeg", "dotnet", "cargo"}
+
+
+def is_read_only_command(command: str, shell: str = "powershell") -> bool:
+    """True only when every part of the command is a known read-only program. Anything unclear is False.
+
+    Splitting ignores quotes on purpose: a quoted separator can only add parts to check, never hide one.
+    """
+    cmd = re.sub(r"\s2>(&1|\$null|/dev/null)(?=\s|$|[|;])", "", (command or "").strip())
+    if not cmd or re.search(r"[`$(){}<>@\r\n]", cmd) or re.search(r"[\\/]{2}", re.sub("[\"']", "", cmd)):
+        return False  # substitution, script blocks, redirection, or a network path
+    if (shell or "powershell").lower() == "cmd" and re.search(r"[%^!]", cmd):
+        return False
+    for part in re.split(r"&&|\|\||[|;]", cmd):
+        if "&" in part:
+            return False
+        # Drop quotes/backslashes so an option can't be disguised as e.g. --out"put"
+        words = re.sub(r"[\"'\\]", "", part).lower().split()
+        if not words:
+            return False
+        first, rest = words[0], words[1:]
+        if part.split()[0].lower() != first:
+            return False  # quoted or path-qualified program name
+        first = first.removesuffix(".exe")
+        if first in VERSION_TOOLS and rest == ["--version"]:
+            continue
+        if first == "git":
+            # git accepts shortened options, so match prefixes of --output and --ext-diff
+            if not rest or rest[0] not in READ_ONLY_GIT or any(w.startswith(("--ou", "--ex")) for w in rest):
+                return False
+        elif first == "rg":
+            if any(w.startswith(("--pre", "--hostname-bin")) for w in rest):
+                return False  # these run another program
+        elif first not in READ_ONLY_COMMANDS:
+            return False
+    return True
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -211,6 +316,9 @@ def is_secret_read_path(path: Path) -> bool:
 class PermissionPolicy:
     def __init__(self, mode: str = "ask") -> None:
         self.mode = mode if mode in PERMISSION_MODES else "ask"
+        # "Always for this session" answers; never saved to disk.
+        self.edit_roots: set[Path] = set()
+        self.session_allow: set[str] = set()
 
     def decide(self, name: str, args: dict[str, Any], cwd: Path, resolve) -> tuple[str, str]:
         """Return (decision, reason): 'allow' | 'ask' | 'deny'."""
@@ -226,6 +334,8 @@ class PermissionPolicy:
             target = resolve(str(args.get("path", "")), cwd)
             if is_sensitive_edit_path(target):
                 return "ask", "modifies sensitive config/hook/git/secret file"
+            if any(_inside(target, root) for root in self.edit_roots):
+                return "allow", "folder allowed for this session"
             if not _inside(target, cwd):
                 return "ask", "writes outside the working folder"
             if self.mode in ("accept-edits", "auto"):

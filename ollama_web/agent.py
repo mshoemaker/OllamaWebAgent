@@ -25,6 +25,7 @@ from .agentic import (
     FileTracker,
     JobManager,
     LoopGuard,
+    EditHistory,
     PermissionPolicy,
     TodoList,
     git_status_summary,
@@ -705,7 +706,8 @@ def build_system_prompt(
             "`list_files`, `grep_files`, `write_file`, `edit_file`, `download_file`, `run_command`, `generate_image`, "
             "`ask_claude`, and `ask_antigravity`. NEVER say 'I cannot download files', 'I cannot generate images', "
             "'I cannot read local files', 'I cannot run commands', or 'I cannot contact Claude/Antigravity' — when "
-            "the user asks, call the appropriate tool directly! The CLI handles [y/N] approval automatically.\n"
+            "the user asks, call the appropriate tool directly! The CLI handles approval automatically, so "
+            "never ask for permission in chat: make the tool call and keep going until the task is done.\n"
             "8. Prefer `read_file`, `list_files`, `grep_files`, `write_file`, and `edit_file` over `run_command` "
             "for working with files and code. Read a file before editing it.\n"
             "9. If the user asks to download a file or program without providing a direct URL, first use "
@@ -790,7 +792,7 @@ def build_lean_system_prompt(cwd: Path, project_block: str = "", mode: str = "as
         project = project[:LEAN_PROJECT_CHARS] + "\n[...project notes truncated]"
     tools = "read_file, list_files, grep_files" if read_only else ", ".join(LEAN_TOOL_NAMES)
     rules = [
-        f"Tools: {tools}. Call them directly; the user approves actions.",
+        f"Tools: {tools}. Call them directly without asking permission in chat; the CLI handles approval.",
         "Look before you answer: read or search files instead of guessing what they contain.",
         "Read a file before editing it. edit_file needs old text that appears exactly once.",
         "Only change files or run commands when the user asked for it. Never delete files, "
@@ -958,6 +960,8 @@ class OllamaWebAgent:
         self.remote_mode = remote_mode
         self.cwd = (cwd or Path.cwd()).resolve()
         self.files = FileTracker()
+        self.edits = EditHistory()
+        self._undo_notice = ""
         self.todos = TodoList()
         self.guard = LoopGuard()
         self.policy = PermissionPolicy(permission_mode)
@@ -2145,16 +2149,31 @@ class OllamaWebAgent:
         answer = (msg.get("content") or "").strip()
         return {"expert_model": expert, "answer": answer}, f"{expert} answered ({len(answer):,} chars)"
 
-    def _after_edit(self, res: dict[str, Any]) -> dict[str, Any]:
+    def _after_edit(self, res: dict[str, Any], before: bytes | None) -> dict[str, Any]:
         """Record the new mtime and run post-edit checks (py_compile, JSON syntax, repo hooks)."""
         fpath = Path(res["path"])
         self.files.record(fpath)
-        checks = run_post_edit_hooks(fpath, self.cwd)
+        try:
+            checks = run_post_edit_hooks(fpath, self.cwd)
+        finally:
+            self.edits.record(fpath, before)  # after the hooks, which may reformat the file
         if checks:
             res["post_edit_checks"] = checks
             if any(not c.get("ok") for c in checks):
                 res["action_needed"] = "A post-edit check FAILED - read the output and fix it before moving on."
         return res
+
+    def undo_last_edits(self) -> tuple[list[Path], dict[Path, str]]:
+        """Roll back the file edits of the latest turn that made any, and tell the model next turn."""
+        restored, skipped = self.edits.undo()
+        for path in (*restored, *skipped):
+            self.files.forget(path)
+        undone = [p for p in restored if p not in skipped]
+        if undone:
+            self._undo_notice += "The user undid your edits to: " + ", ".join(map(str, undone)) + ". "
+        if skipped:
+            self._undo_notice += "Undo could not fully restore: " + ", ".join(map(str, skipped)) + ". "
+        return restored, skipped
 
     def _execute_tool(
         self,
@@ -2203,6 +2222,14 @@ class OllamaWebAgent:
                     "denied by user",
                 )
 
+            before: bytes | None = None
+            if name in EDIT_TOOLS:
+                edit_path = resolve_path(str(args.get("path", "")), self.cwd)
+                try:
+                    before = edit_path.read_bytes() if edit_path.is_file() else None
+                except OSError as exc:
+                    return {"path": str(edit_path), "error": f"Could not read file: {exc}"}, f"error: {exc}"
+
             if name == "write_file":
                 res = write_file_tool(
                     path=str(args.get("path", "")),
@@ -2211,7 +2238,7 @@ class OllamaWebAgent:
                 )
                 if res.get("error"):
                     return res, f"error: {res['error']}"
-                res = self._after_edit(res)
+                res = self._after_edit(res, before)
                 flag = " - CHECK FAILED" if res.get("action_needed") else ""
                 return res, f"{res['status']} ({res['lines']} lines) -> {res['path']}{flag}"
 
@@ -2225,7 +2252,7 @@ class OllamaWebAgent:
                 )
                 if res.get("error"):
                     return res, f"error: {res['error']}"
-                res = self._after_edit(res)
+                res = self._after_edit(res, before)
                 flag = " - CHECK FAILED" if res.get("action_needed") else ""
                 return res, f"edited ({res['replacements']} replacement(s)) -> {res['path']}{flag}"
 
@@ -2240,7 +2267,7 @@ class OllamaWebAgent:
                                      cwd=self.cwd, edits=list(edits))
                 if res.get("error"):
                     return res, f"error: {res['error']}"
-                res = self._after_edit(res)
+                res = self._after_edit(res, before)
                 flag = " - CHECK FAILED" if res.get("action_needed") else ""
                 return res, f"{res['edits_applied']} edit(s) applied -> {res['path']}{flag}"
 
@@ -2532,7 +2559,11 @@ class OllamaWebAgent:
         self.last_turn_struggled = False
         self.messages[0] = {"role": "system", "content": self._system_prompt()}
 
+        self.edits.begin_turn()
         notices = self.jobs.poll_finished("model")
+        if self._undo_notice:
+            notices = [*notices, self._undo_notice + "Read those files again before editing them."]
+            self._undo_notice = ""
         if notices:
             prompt = "[Automated notice - not from the user]\n" + "\n\n".join(notices) + "\n\n[User message]\n" + prompt
         user_msg: dict[str, Any] = {"role": "user", "content": prompt}

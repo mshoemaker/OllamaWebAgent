@@ -124,6 +124,12 @@ def suggest_command_prefix(command: str) -> str:
     parts = (command or "").strip().split()
     if not parts:
         return ""
+    # Pre-approving a shell or interpreter by itself would pre-approve everything it can run
+    program = re.split(r"[\\/]", parts[0].strip("\"'").lower())[-1].removesuffix(".exe")
+    if program in ("powershell", "pwsh", "cmd", "bash", "sh", "wsl", "&"):
+        return ""
+    if program in ("python", "py", "node", "uv", "npx") and (len(parts) < 2 or parts[1].startswith("-")):
+        return ""
     # For multi-word CLIs like `git status`, `ollama list`, `docker ps`, keep 2 tokens
     if len(parts) >= 2 and parts[0].lower() in (
         "git", "ollama", "docker", "uv", "npm", "npx", "pip", "python", "py", "gh", "gcloud", "bq", "winget"

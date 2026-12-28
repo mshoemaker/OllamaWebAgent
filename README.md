@@ -2,11 +2,11 @@
 
 Gives your local **Ollama** models a Claude Code / Antigravity-style terminal experience:
 - **Multi-Step Web Research & PDF Reading:** Native tool calling (`web_search`, `news_search`, `fetch_webpage`) powered by local **SearXNG** (`http://127.0.0.1:8888`, with automatic DuckDuckGo fallback), including `download_links` extraction and online/local **PDF reading**.
-- **Workspace & Codebase Tools:** Native `read_file` (text + PDF), `list_files`, `grep_files`, plus `write_file` and `edit_file` with **colorized unified diff previews** and `[y/N]` approval.
+- **Workspace & Codebase Tools:** Native `read_file` (text + PDF), `list_files`, `grep_files`, plus `write_file` and `edit_file` with **colorized unified diff previews** whenever approval is needed.
 - **Project Auto-Context:** Automatically loads `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` from your current folder (or git root), with `/cd` to jump between projects.
 - **Vision, Screenshots & Image Generation:** Analyze local images (`/image <path>`, `--image <path>`) or Windows clipboard screenshots (`/paste`), and generate images with `generate_image` or `/draw [--sdxl|--comfyui|--agy]` (auto-unloading Ollama VRAM before local SDXL or ComfyUI runs).
 - **Live Streaming & Context Management:** Streams rendered Markdown live as tokens generate, tracks context window usage (`Ctx: X / 32.8k`), and includes `/compact` to summarize long sessions.
-- **Safe Downloads & Pre-Approved Commands:** `download_file` and `run_command` with `[y/N/a]` approval, a Gemini-style `approved_commands.json` allowlist, and anti-chaining guards.
+- **Safe Downloads & Pre-Approved Commands:** `download_file` and `run_command` with yes / always / no approval (read-only commands never ask), a Gemini-style `approved_commands.json` allowlist, and anti-chaining guards.
 - **Resumable Sessions & Persistent Memory:** Auto-saved sessions (`ollama-web -r`, `/save`, `/sessions`, `/resume`) plus cross-session memory (`/remember`, `/memory`, `save_memory`).
 - **Enlist Claude Code or Antigravity:** Ask Ollama to consult Claude Code (`ask_claude`) or Antigravity (`ask_antigravity`) with `[y/N]` quota-safe approval, or call them directly via `/claude <prompt>` and `/agy <prompt>`.
 
@@ -20,12 +20,22 @@ These behaviours make a small local model work carefully on real, multi-step tas
 | **Self-verification** | `view_image` lets the model look at images it produced (rendered frames, charts, thumbnails); non-vision models get a description from a local vision model. **Post-edit checks** run after every edit (Python `py_compile` and JSON syntax by default; add your own in `.ollama-web/hooks.json`, see `hooks.example.json`) and failures go straight back to the model. |
 | **Plans & loop guard** | `todo_write` keeps a visible task list (shown to the model every step, `/todo` for you). Step budget is 40 per turn; a **loop guard** blocks the 3rd identical call and stops after 4 failing calls in a row. |
 | **Background jobs** | `run_command background:true` runs detached with an **exit-code marker**; the model gets an **automated notice when a job finishes**, can `wait_for_job` until a log line matches a regex, chain jobs with `after_pid`, and `stop_job` (whole process tree). Finished jobs are also announced at your prompt. |
-| **Permission modes** | `--mode` / `/mode`: `plan` (read-only, proposes a plan), `ask` (default; approve every action), `accept-edits` (file edits inside the working folder auto-approved), `auto` (everything auto-approved **except high-stakes actions**: deletes, `git push/reset/clean`, scheduled tasks, uploads/publishing, outward network writes, cloud consults, and writes outside the working folder). |
+| **Permission modes** | `--mode` / `/mode`: `plan` (read-only, proposes a plan), `ask` (approve edits and commands), `accept-edits` (**default**; file edits inside the working folder auto-approved), `auto` (everything auto-approved **except high-stakes actions**: deletes, `git push/reset/clean`, scheduled tasks, uploads/publishing, outward network writes, cloud consults, and writes outside the working folder). |
 | **Context management** | Auto-compacts at ~80% of `num_ctx`, keeping the **last turns verbatim**. Huge tool outputs are saved to `scratch/tool_outputs/` and the model sees head/tail + a path it can `read_file`. |
 | **Reliable shells** | `run_command` takes `shell: powershell | cmd | bash` and always returns the **real exit code** (PowerShell native-stderr is never fatal). The model is told to write multi-line work into `scratch/` scripts instead of fragile inline commands. |
 | **Local expert first** | `ask_local_expert` consults a bigger local model (`qwen3-coder:30b`, `gemma4:26b`, ... or `OLLAMA_WEB_EXPERT_MODEL`) before spending cloud quota on Claude/Antigravity. |
 | **Typed memory** | `save_memory` stores a type (`user`, `feedback`, `project`, `reference`) plus **Why** and **How to apply**; memory is grouped by type in the prompt. |
 | **Git & skills** | `git_status` tool + "never commit/push unless asked" rule. Skills can declare `when_to_use:` and `args:` in front-matter; the model sees the skill list and can `load_skill` itself. |
+
+### When it asks
+
+- **Never asks:** reading and searching, read-only commands (`ls`, `Get-Content`, `git status`, `git log | Select-Object -First 5`, ...), and in the default `accept-edits` mode, file edits inside the working folder.
+- **Asks, with an "always" answer:** other commands (saved to `approved_commands.json`), edits elsewhere (that folder, this session), new downloads into the working folder (that site, this session), and local image generation (this session).
+- **Always asks** (unless started with `-y`): high-stakes commands, unless you pre-approved that exact action (`/allow git push`; a broad `/allow git` doesn't count); sensitive files (`.env`, `.git`, hooks); and cloud consults.
+
+`/undo` rolls back the file edits from the last turn that made any; repeat it to go further back. It covers this session's `write_file` / `edit_file` / `multi_edit` changes, not files changed by commands, and it leaves a file alone if it has changed since. It is a terminal command, not available in remote sessions.
+
+Press **Shift+Tab** at the prompt to change mode, or set `OLLAMA_WEB_MODE` (for example `auto`) to change the default. Remote sessions keep their own, stricter default (`plan`).
 
 ### Automatic model routing
 
@@ -35,9 +45,9 @@ Before each prompt the agent picks the most suitable installed model with fast k
 |---|---|
 | Image attached and the current model can't see | switches to a vision model (even if pinned) |
 | Clear coding task (stack trace, failing tests, code fences, file names; or code words inside a code repo) | **switches** to the code model and says so in one line |
-| Weaker coding hint, or a planning/analysis question | **asks**: `[y]es / [N]o / [a]lways for this kind of task` (a "no" keeps it quiet for 4 turns) |
+| Weaker coding hint, or a planning/analysis question | prints a one-line **tip** and carries on (then stays quiet for 4 turns); `/router suggest` **asks** instead |
 | Two everyday prompts in a row on a big model | switches back to the fast default model |
-| The model struggled (loop guard or 3+ failed tool calls) | offers to load a bigger model for the next try |
+| The model struggled (loop guard or 3+ failed tool calls) | tips a bigger model for the next try (`/router suggest` asks) |
 
 ### Refusal fallback (uncensored model)
 
@@ -111,7 +121,7 @@ ollama-web --status
 - `/go [alias]` — jump to a bookmarked repo (`video`, `whatif`, `agent`; manage with `--add` / `--remove` in [projects.json](file:///D:/Sandbox/OllamaWebAgent/projects.json))
 - `/cd <folder>` — switch working directory and auto-load `CLAUDE.md`/`GEMINI.md`/`AGENTS.md`
 - `/git-all` (or `ollama-web --git-all`) — check branch & push/commit sync status across all bookmarked repos
-- `/skills` / `/skill <name> [notes]` — list and run reusable `.md` prompt skills in `skills/`
+- `/skills` / `/skill <name> [notes]` — list and run reusable `.md` prompt skills in `skills/` (`debug`, `init-project`, `commit`, `code-review`, ...)
 - `/copy [code|#]` — copy last answer, last fenced code block, or source URL `#` straight to Windows clipboard
 - `/open <# or url>` — open source `#` or any URL in your browser (and copy it to clipboard)
 - `/context` — show working directory, loaded project docs, and context token usage

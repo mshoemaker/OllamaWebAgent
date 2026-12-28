@@ -13,7 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ollama_web.agentic import (  # noqa: E402
-    FileTracker, JobManager, LoopGuard, PermissionPolicy, TodoList, run_foreground, spool_tool_output,
+    FileTracker, JobManager, LoopGuard, PermissionPolicy, TodoList, is_high_stakes_command, is_read_only_command,
+    run_foreground, spool_tool_output,
 )
 from ollama_web.memory import MemoryStore  # noqa: E402
 from ollama_web.workspace import edit_file_tool, preview_edit_file, resolve_path  # noqa: E402
@@ -83,6 +84,26 @@ def test_permission_policy():
     for risky in ("git push origin main", "schtasks /create /tn x", "Remove-Item foo -Recurse", "python upload_youtube.py"):
         assert auto.decide("run_command", {"command": risky}, d, resolve_path)[0] == "ask", risky
     assert auto.decide("ask_claude", {"prompt": "hi"}, d, resolve_path)[0] == "ask"
+
+
+def test_read_only_commands():
+    for cmd in ("ls", "Get-ChildItem -Recurse | Select-Object -First 5", "git status", "git log --oneline -5 | head -3",
+                "Get-Content a.txt 2>$null", "python --version", "git diff --stat; git status", "rg -n foo src"):
+        assert is_read_only_command(cmd), cmd
+    for cmd in ("", "rm x", "ls; rm x", "ls && npm test", "ls & del x", "cat a > b", "echo $(rm x)", "echo `rm x`",
+                "ls | ForEach-Object { del $_ }", "git push", "git branch -D x", "git -c core.pager=x log",
+                "git diff --output=x", "git diff --outp=x", 'git diff --out"put"=x', "git log --ext-diff",
+                "rg --pre evil x", "Get-Content \\\\host\\share\\x", 'cat "\\"/host/x', "cat /\\host/x",
+                "ls\nrm x", "python -c x", "find . -delete", "FOO=1 ls", "./ls", "powershell ls", "rg 'a|b' src"):
+        assert not is_read_only_command(cmd), cmd
+    assert is_read_only_command("git log --format=%h") and not is_read_only_command("echo %X%", "cmd")
+
+
+def test_formatting_is_not_high_stakes():
+    for cmd in ("git log --format=%h", "Get-Process | Format-Table", "npm run format"):
+        assert not is_high_stakes_command(cmd), cmd
+    for cmd in ("format D:", "format.com d: /q", "Format-Volume -DriveLetter D"):
+        assert is_high_stakes_command(cmd), cmd
 
 
 def test_foreground_exit_codes():
