@@ -1,6 +1,6 @@
 [project]
 name = "ollama-web-agent"
-version = "0.1.0"
+version = "1.0.1"
 description = "Local agentic web-research CLI for Ollama powered by SearXNG"
 readme = "README.md"
 requires-python = ">=3.11"

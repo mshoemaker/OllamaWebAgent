@@ -12,7 +12,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 from rich.console import Console
-from rich.live import Live
 from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
@@ -55,6 +54,7 @@ from .search import (
     resolve_download_path,
     suggest_command_prefix,
 )
+from .stream_view import StreamView
 from .workspace import (
     encode_image_file,
     grab_clipboard_image,
@@ -1273,22 +1273,23 @@ def _run_turn(
         return 0
 
     status = console.status(f"[cyan]{agent.model}[/cyan] thinking...", spinner="dots")
-    live_box: dict[str, Any] = {"live": None, "buf": "", "status_active": False}
+    live_box: dict[str, Any] = {"view": None, "streamed": False, "status_active": False}
+
+    def end_stream() -> None:
+        if live_box["view"] is not None:
+            live_box["view"].finish()
+            live_box["view"] = None
 
     def start_spinner(msg: str) -> None:
-        if live_box["live"] is not None:
-            live_box["live"].stop()
-            live_box["live"] = None
-            live_box["buf"] = ""
+        end_stream()
+        live_box["streamed"] = False
         status.update(msg)
         if not live_box["status_active"]:
             status.start()
             live_box["status_active"] = True
 
     def pause_ui() -> None:
-        if live_box["live"] is not None:
-            live_box["live"].stop()
-            live_box["live"] = None
+        end_stream()
         if live_box["status_active"]:
             status.stop()
             live_box["status_active"] = False
@@ -1322,23 +1323,16 @@ def _run_turn(
         console.print(f"  [dim]>[/dim] [yellow]{label}[/yellow] [dim]-> {ev.summary} ({ev.elapsed_s}s)[/dim]")
 
     def on_token(token: str) -> None:
-        if not live_box["buf"] and not token.strip():
+        if live_box["view"] is None and not token.strip():
             return
         if live_box["status_active"]:
             status.stop()
             live_box["status_active"] = False
             console.print()
-        live_box["buf"] += token
-        if live_box["live"] is None:
-            live_box["live"] = Live(
-                Markdown(live_box["buf"]),
-                console=console,
-                refresh_per_second=12,
-                vertical_overflow="visible",
-            )
-            live_box["live"].start()
-        else:
-            live_box["live"].update(Markdown(live_box["buf"]))
+        if live_box["view"] is None:
+            live_box["view"] = StreamView(console)
+        live_box["streamed"] = True
+        live_box["view"].feed(token)
 
     try:
         res = agent.ask(
@@ -1355,9 +1349,7 @@ def _run_turn(
         console.print(f"[red]Error:[/red] {exc}")
         return 1
     finally:
-        if live_box["live"] is not None:
-            live_box["live"].stop()
-            live_box["live"] = None
+        end_stream()
         if live_box["status_active"]:
             status.stop()
             live_box["status_active"] = False
@@ -1366,7 +1358,7 @@ def _run_turn(
         console.print(Panel(res.thinking, title="Thinking", border_style="dim"))
 
     # If nothing streamed (e.g., empty response), print cleanly
-    if not live_box["buf"]:
+    if not live_box["streamed"]:
         console.print()
         console.print(Markdown(res.answer or "_(empty response)_"))
 
